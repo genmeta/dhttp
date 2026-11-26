@@ -76,28 +76,6 @@ impl DhttpNetwork {
         self.interfaces.resume().await
     }
 
-    /// A named client may accept our connection while having no HTTP listener.
-    /// Keep serving its streams, but let the next outbound request dial the name.
-    pub(crate) fn forget_rejected_reverse(h3: &H3, error: &Error) {
-        let transport = h3.transport();
-        if transport.role != h3x::Role::Server
-            || !matches!(error, Error::Http3 { source } if source.code == h3x::ErrorCode::RequestRejected)
-        {
-            return;
-        }
-        if let (Ok(network), Some(local), Some(remote)) = (
-            Self::global(),
-            &transport.handshake.local,
-            &transport.handshake.remote,
-        ) {
-            let key = ConnectionKey::Incoming {
-                local: Arc::from(local.name()),
-                remote: Some(Arc::from(remote.name())),
-            };
-            network.pool.remove_connection(&key, h3);
-        }
-    }
-
     pub(crate) async fn get_connection(
         &'static self,
         local: Option<Endpoint>,

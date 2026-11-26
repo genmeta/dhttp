@@ -1117,7 +1117,7 @@ dependencies = [
 
 [[package]]
 name = "dhttp"
-version = "0.7.2"
+version = "0.7.1"
 dependencies = [
  "async-stream",
  "bytes",

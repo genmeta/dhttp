@@ -178,9 +178,8 @@ impl IntoFuture for Request<Empty> {
         Box::pin(async move {
             let h3 = self.connect().await?;
             let (writer, reader) = h3.open_bi().await?;
-            let mut response = send_empty_request(self.message, writer, reader, h3.qpack().clone())
-                .await
-                .inspect_err(|error| DhttpNetwork::forget_rejected_reverse(&h3, error))?;
+            let mut response =
+                send_empty_request(self.message, writer, reader, h3.qpack().clone()).await?;
             if let Some(peer) = h3.transport().handshake.remote.clone() {
                 response.extensions_mut().insert(peer);
             }
@@ -201,9 +200,7 @@ impl IntoFuture for Request<WndBuf> {
             let (request, response) =
                 send_request(self.message, writer, reader, h3.qpack().clone());
             let response: RequestFuture = Box::pin(async move {
-                let mut response = response
-                    .await
-                    .inspect_err(|error| DhttpNetwork::forget_rejected_reverse(&h3, error))?;
+                let mut response = response.await?;
                 if let Some(peer) = peer {
                     response.extensions_mut().insert(peer);
                 }

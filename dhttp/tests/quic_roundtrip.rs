@@ -34,10 +34,7 @@ impl Resolve for PeerResolver {
     ) -> ResolveFuture<'a> {
         async move {
             self.1.fetch_add(1, Ordering::SeqCst);
-            assert!(matches!(
-                name,
-                "server.dhttp.net" | "wrong.dhttp.net" | "client.dhttp.net"
-            ));
+            assert!(matches!(name, "server.dhttp.net" | "wrong.dhttp.net"));
             assert!(family.is_none());
             Ok(futures::stream::iter([(Source::System, self.0)]).boxed())
         }
@@ -325,9 +322,8 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
         reverse.into_body().collect().await.unwrap().to_bytes(),
         "reverse"
     );
-    let serving = server.clone();
     let replacement = tokio::spawn(async move {
-        serving
+        server
             .listen(
                 Scope::Loopback.into(),
                 tower::service_fn(|_: http::Request<Body>| async {
@@ -380,41 +376,10 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
     .await
     .expect("an invalid server certificate must fail promptly");
     assert!(wrong_peer.is_err());
-    client_listener.abort();
-    let _ = client_listener.await;
-    let uri: dhttp::Uri = "https://client~/reverse".parse().unwrap();
-    let (mut request, receipt) = server.post(uri.clone()).write(b"retry").await.unwrap();
-    let _ = request.shutdown().await;
-    assert!(
-        matches!(receipt.await, Err(dhttp::Error::Http3 { source }) if source.code == h3x::ErrorCode::RequestRejected)
-    );
-    let before = resolutions.load(Ordering::SeqCst);
-    let restored = tokio::spawn(
-        client
-            .listen(
-                Scope::Loopback.into(),
-                tower::service_fn(|_: http::Request<Body>| async {
-                    Ok::<_, dhttp::BoxError>(http::Response::new(Full::new(Bytes::from_static(
-                        b"restored",
-                    ))))
-                }),
-            )
-            .await
-            .unwrap(),
-    );
-    wait_listener("client.dhttp.net").await;
-    let response = tokio::time::timeout(Duration::from_secs(5), server.get(uri))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        response.into_body().collect().await.unwrap().to_bytes(),
-        "restored"
-    );
-    assert!(resolutions.load(Ordering::SeqCst) > before);
-    restored.abort();
     replacement.abort();
     let _ = replacement.await;
+    client_listener.abort();
+    let _ = client_listener.await;
     assert!(
         qconn::ServerRegistry::global()
             .get("server.dhttp.net")
