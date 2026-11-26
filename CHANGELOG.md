@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.7.2] - Unreleased
+
+- Evict a reverse connection from the outbound pool when its peer rejects a request with HTTP/3 RequestRejected. The caller can retry with its original message key over a freshly resolved connection.
+
 ## [0.7.1] - 2026-10-14
 
 ### Fixed

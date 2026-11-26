@@ -3,7 +3,7 @@ resolver = "3"
 members = ["dhttp", "home", "access", "log", "api"]
 
 [workspace.package]
-version = "0.7.1"
+version = "0.7.2"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/genmeta/dhttp"
