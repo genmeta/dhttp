@@ -41,16 +41,16 @@ clap = { version = "4", features = ["derive"] }
 chrono = { version = "0.4", features = ["serde"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 
-# Release dependencies use compatible crates.io versions.
-qbase = { version = "0.7.0" }
-qconn = { version = "0.9.0", package = "qconnection" }
-qtransport = { version = "0.1.0" }
-qprotocol = { version = "0.7.0" }
-qresolve = { version = "0.9.0" }
-qudp = { version = "0.8.1" }
-qrecovery = { version = "0.7.0" }
-qtls = { version = "0.1.0" }
-h3x = { version = "0.7.0" }
+# Local development uses the sibling dquic and h3x checkouts.
+qbase = { path = "../dquic/qbase", version = "0.7.0" }
+qconn = { path = "../dquic/qconnection", version = "0.9.0", package = "qconnection", features = ["ocsp-must-staple"] }
+qtransport = { path = "../dquic/qtransport", version = "0.1.0" }
+qprotocol = { path = "../dquic/qprotocol", version = "0.7.0" }
+qresolve = { path = "../dquic/qresolve", version = "0.9.0" }
+qudp = { path = "../dquic/qudp", version = "0.8.1" }
+qrecovery = { path = "../dquic/qrecovery", version = "0.7.0" }
+qtls = { path = "../dquic/qtls", version = "0.1.0", features = ["ocsp-must-staple"] }
+h3x = { path = "../h3x", version = "0.7.0" }
 dhttp-home = { path = "home", version = "0.6.1", default-features = false }
 dhttp = { path = "dhttp", version = "0.7.1" }
 dhttp-access = { path = "access", version = "0.5.0" }
