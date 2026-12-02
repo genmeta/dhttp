@@ -1,11 +1,11 @@
 //! Select OS network interfaces. Dock owns UDP reception, routes and NAT maintenance.
-use super::{NetworkBinding, connection::Connections};
-use qprotocol::{Dock, SocketBinding, UdpSocket};
+use super::NetworkBinding;
+use qprotocol::{Dock, UdpSocket};
 use std::{
     collections::{HashMap, HashSet},
     io,
     net::{IpAddr, SocketAddr, SocketAddrV6},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Weak},
     time::Duration,
 };
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -15,10 +15,11 @@ pub(super) struct Interfaces {
     active: watch::Receiver<Vec<(NetworkBinding, Weak<UdpSocket>)>>,
 }
 
-struct Refresh {
-    restart: bool,
-    finished: oneshot::Sender<io::Result<()>>,
-}
+type Refresh = oneshot::Sender<io::Result<()>>;
+
+// Dock calls its process-wide factory synchronously. Scope the selected interface to
+// this one call; unrelated callers (including ephemeral sockets) use OS routing.
+tokio::task_local! { static BIND_INDEX: u32; }
 
 fn stopped() -> io::Error {
     io::Error::new(
@@ -35,21 +36,25 @@ async fn subscribe() -> io::Result<netwatcher::AsyncWatch> {
 }
 
 impl Interfaces {
-    pub(super) async fn init(pool: Arc<Mutex<Option<Connections>>>) -> io::Result<Self> {
+    pub(super) async fn init() -> io::Result<Self> {
         let mut watcher = subscribe().await?;
         qtransport::router::QuicRouter::global();
         let dock = Dock::global().clone();
-        let mut bindings = HashMap::new();
+        dock.with_socket_factory(Arc::new(|addr| {
+            UdpSocket::bind(addr, BIND_INDEX.try_with(|index| *index).unwrap_or(0))
+        }));
+        let mut bindings = Vec::new();
         let (published, active) = watch::channel(Vec::new());
         let (commands, mut requests) = mpsc::unbounded_channel::<Refresh>();
-        let failed = Arc::new(Notify::new());
-        dock.on_socket_error(Arc::new({
-            let failed = failed.clone();
-            move |_, _| failed.notify_one()
+        let closed = Arc::new(Notify::new());
+        dock.on_socket_closed(Arc::new({
+            let closed = closed.clone();
+            move |_| closed.notify_one()
         }));
-        let mut needs_retry = scan(&dock, &mut bindings, &published).await?;
+        let mut needs_retry = scan(&dock, &mut bindings, &published)?;
         tokio::spawn(async move {
             let refresh_dns = Notify::new();
+            let nodes_added = Notify::new();
             let watch_interfaces = async {
                 let mut retry = tokio::time::interval(Duration::from_secs(1));
                 retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -62,36 +67,24 @@ impl Interfaces {
                             while let Ok(next) = requests.try_recv() { pending.push(next); }
                         }
                         _ = watcher.changed() => { refresh_dns.notify_one(); }
-                        _ = failed.notified() => {}
+                        _ = closed.notified() => { needs_retry = true; continue; }
+                        _ = nodes_added.notified() => {}
                         _ = retry.tick(), if needs_retry => {}
-                    }
-                    let restart = pending.iter().any(|cmd| cmd.restart);
-                    if restart {
-                        let retired = pool.lock().unwrap().take();
-                        drop(retired);
-                        published.send_replace(vec![]);
-                        futures::future::join_all(
-                            bindings.drain().map(|(_, binding)| binding.close()),
-                        )
-                        .await;
                     }
                     let result = async {
                         if !pending.is_empty() {
                             watcher = subscribe().await?;
                             refresh_dns.notify_one();
                         }
-                        scan(&dock, &mut bindings, &published).await
+                        scan(&dock, &mut bindings, &published)
                     }
                     .await;
                     needs_retry = result.as_ref().copied().unwrap_or(true);
-                    if result.is_ok() {
-                        pool.lock().unwrap().get_or_insert_with(Connections::new);
-                    }
                     if let Err(e) = &result {
                         tracing::warn!(%e, "network scan failed");
                     }
                     for cmd in pending {
-                        let _ = cmd.finished.send(
+                        let _ = cmd.send(
                             result
                                 .as_ref()
                                 .map(|_| ())
@@ -103,17 +96,15 @@ impl Interfaces {
             tokio::pin!(watch_interfaces);
             tokio::select! {
                 _ = &mut watch_interfaces => {}
-                _ = discover_stun(&dock, &refresh_dns) => watch_interfaces.await,
+                _ = discover_stun(&dock, &refresh_dns, &nodes_added) => watch_interfaces.await,
             }
         });
         Ok(Self { commands, active })
     }
 
-    pub(super) async fn refresh(&self, restart: bool) -> crate::Result<()> {
+    pub(super) async fn refresh(&self) -> crate::Result<()> {
         let (finished, result) = oneshot::channel();
-        self.commands
-            .send(Refresh { restart, finished })
-            .map_err(|_| stopped())?;
+        self.commands.send(finished).map_err(|_| stopped())?;
         Ok(result.await.map_err(|_| stopped())??)
     }
 
@@ -135,78 +126,104 @@ impl Interfaces {
     }
 }
 
-async fn discover_stun(dock: &Dock, refresh: &Notify) {
-    // Applications can provision bootstrap nodes before initializing DHTTP.
-    let mut previous = dock.topology().stun().stun_servers();
-    if !previous.is_empty() {
-        return;
-    }
-    loop {
+async fn discover_stun(dock: &Dock, refresh: &Notify, added: &Notify) {
+    let stun = dock.topology().stun();
+    while stun.stun_servers4().is_empty() || stun.stun_servers6().is_empty() {
         let lookup = tokio::net::lookup_host(("nat.genmeta.net", 20002));
-        let mut delay = Duration::from_secs(20);
         if let Ok(Ok(nodes)) = tokio::time::timeout(Duration::from_secs(10), lookup).await {
-            let nodes: Vec<_> = nodes.collect();
-            if !nodes.is_empty() {
-                if dock.topology().stun().stun_servers() != previous {
-                    return;
+            let mut v4 = Vec::new();
+            let mut v6 = Vec::new();
+            for node in nodes {
+                match node {
+                    SocketAddr::V4(addr) => v4.push(addr),
+                    SocketAddr::V6(addr) => v6.push(addr),
                 }
-                dock.bootstrap(nodes);
-                previous = dock.topology().stun().stun_servers();
-                delay = Duration::from_secs(300);
+            }
+            if !v4.is_empty() && stun.stun_servers4().is_empty() {
+                dock.bootstrap4(v4);
+                added.notify_one();
+            }
+            if !v6.is_empty() && stun.stun_servers6().is_empty() {
+                dock.bootstrap6(v6);
+                added.notify_one();
             }
         }
-        tokio::select! { _ = tokio::time::sleep(delay) => {}, _ = refresh.notified() => {} }
+        tokio::select! { _ = tokio::time::sleep(Duration::from_secs(20)) => {}, _ = refresh.notified() => {} }
     }
 }
 
-async fn scan(
+struct Binding {
+    nic: InterfaceAddress,
+    bound: SocketAddr,
+    socket: Weak<UdpSocket>,
+    had_agent: bool,
+}
+
+fn scan(
     dock: &Arc<Dock>,
-    bindings: &mut HashMap<InterfaceAddress, SocketBinding>,
+    bindings: &mut Vec<Binding>,
     published: &watch::Sender<Vec<(NetworkBinding, Weak<UdpSocket>)>>,
 ) -> io::Result<bool> {
     let desired = interfaces(&netwatcher::list_interfaces().map_err(io::Error::other)?);
-    let stale: Vec<_> = bindings
-        .extract_if(|nic, binding| {
-            !desired.contains(nic)
-                || binding.is_finished()
-                || binding
-                    .socket()
-                    .local_addr()
-                    .ok()
-                    .and_then(|bound| dock.find_socket(bound))
-                    .is_none_or(|live| !Arc::ptr_eq(&live, binding.socket()))
-        })
-        .map(|(_, binding)| binding)
-        .collect();
-    for binding in stale {
-        binding.close().await;
-    }
+    reconcile(dock, bindings, published, &desired)
+}
+
+fn reconcile(
+    dock: &Arc<Dock>,
+    bindings: &mut Vec<Binding>,
+    published: &watch::Sender<Vec<(NetworkBinding, Weak<UdpSocket>)>>,
+    desired: &HashSet<InterfaceAddress>,
+) -> io::Result<bool> {
+    // Keep track of Dock-owned receivers even while their interface is absent. A
+    // returning interface may reuse its live socket instead of leaking another one.
+    bindings.retain(|b| {
+        dock.find_socket(b.bound)
+            .is_some_and(|s| Weak::ptr_eq(&b.socket, &Arc::downgrade(&s)))
+    });
+    let stun = dock.topology().stun();
     let mut needs_retry = false;
     for nic in desired {
-        if bindings.contains_key(&nic) {
+        let needs_agent = match nic.addr.ip() {
+            IpAddr::V4(ip) => {
+                !ip.is_loopback() && !ip.is_link_local() && !stun.stun_servers4().is_empty()
+            }
+            IpAddr::V6(ip) => {
+                !ip.is_loopback() && !ip.is_unicast_link_local() && !stun.stun_servers6().is_empty()
+            }
+        };
+        // Dock snapshots its agent at creation. When DNS arrives late, open one
+        // agent-enabled binding and keep the original LAN socket for active streams.
+        if bindings
+            .iter()
+            .any(|b| b.nic == *nic && (!needs_agent || b.had_agent))
+        {
             continue;
         }
-        match dock.bind_interface(nic.addr, nic.index) {
-            Ok(binding) => {
-                bindings.insert(nic, binding);
-            }
+        match BIND_INDEX.sync_scope(nic.index, || dock.use_socket(nic.addr)) {
+            Ok(socket) => bindings.push(Binding {
+                nic: nic.clone(),
+                bound: socket.local_addr()?,
+                socket: Arc::downgrade(&socket),
+                had_agent: needs_agent,
+            }),
             Err(error) => {
                 needs_retry = true;
-                tracing::warn!(device = %nic.name, addr = %nic.addr, %error, "interface bind failed")
+                tracing::warn!(device = %nic.name, addr = %nic.addr, %error, "interface bind failed");
             }
         }
     }
     published.send_replace(
         bindings
             .iter()
-            .filter_map(|(nic, binding)| {
-                Some((
+            .filter(|b| desired.contains(&b.nic))
+            .map(|b| {
+                (
                     NetworkBinding {
-                        device: nic.name.clone(),
-                        address: binding.socket().local_addr().ok()?,
+                        device: b.nic.name.clone(),
+                        address: b.bound,
                     },
-                    Arc::downgrade(binding.socket()),
-                ))
+                    b.socket.clone(),
+                )
             })
             .collect(),
     );

@@ -25,6 +25,14 @@ impl fmt::Display for PeerResolver {
     }
 }
 
+impl dhttp::resolve::Publish for PeerResolver {
+    fn publish<'a>(
+        &'a self,
+        _: &mut dyn Iterator<Item = dhttp::resolve::EndpointAddr>,
+    ) -> dhttp::resolve::PublishFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
+}
 impl Resolve for PeerResolver {
     fn lookup<'a>(
         &'a self,
@@ -71,7 +79,7 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
     DhttpNetwork::init().await.unwrap();
     // Sources can be registered independently of network startup.
     let resolutions = Arc::new(AtomicUsize::new(0));
-    dhttp::resolve::Resolver::add(Arc::new(PeerResolver(address, resolutions.clone())));
+    dhttp::resolve::NameService::add(Arc::new(PeerResolver(address, resolutions.clone())));
     let ca = fs::read(root.join("ca.crt")).unwrap();
     qtls::RootCerts::set(
         rustls_pemfile::certs(&mut ca.as_slice())
@@ -343,7 +351,8 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
                     async move {
                         if request.uri().path() == "/during-wake" {
                             started.send(())?;
-                            request.into_body().collect().await?;
+                            let body = request.into_body().collect().await?.to_bytes();
+                            return Ok(http::Response::new(Full::new(body)));
                         }
                         Ok::<_, dhttp::BoxError>(http::Response::new(Full::new(
                             Bytes::from_static(b"replacement"),
@@ -374,8 +383,9 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
     );
     // Keep named and anonymous exchanges open until a confirmed system wake.
     let uri: dhttp::Uri = "https://server~/during-wake".parse().unwrap();
-    let (_named_writer, named_response) = client.post(uri.clone()).write("partial").await.unwrap();
-    let (_anonymous_writer, anonymous_response) =
+    let (mut named_writer, named_response) =
+        client.post(uri.clone()).write("partial").await.unwrap();
+    let (mut anonymous_writer, anonymous_response) =
         dhttp::Anonymous.post(uri).write("partial").await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         assert!(pending.recv().await.is_some());
@@ -389,11 +399,20 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
         .await
         .unwrap();
     let (named, anonymous) = tokio::time::timeout(Duration::from_secs(3), async {
+        for writer in [&mut named_writer, &mut anonymous_writer] {
+            writer.write_all(b"-complete").await.unwrap();
+            writer.shutdown().await.unwrap();
+        }
         tokio::join!(named_response, anonymous_response)
     })
     .await
     .unwrap();
-    assert!(named.is_err() && anonymous.is_err());
+    for response in [named.unwrap(), anonymous.unwrap()] {
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            "partial-complete"
+        );
+    }
     let next = tokio::time::timeout(
         Duration::from_secs(5),
         client.get("https://server~/after-wake".parse().unwrap()),
@@ -407,8 +426,8 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
     );
     assert_eq!(
         resolutions.load(Ordering::SeqCst),
-        3,
-        "next request performs one fresh handshake"
+        2,
+        "foreground refresh reuses the healthy connection"
     );
     // An anonymous client still rejects a peer without credentials for the target name.
     let wrong = Endpoint::load("wrong").await.unwrap();

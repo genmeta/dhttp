@@ -21,6 +21,14 @@ impl fmt::Display for Resolver {
         f.write_str("SDK local test resolver")
     }
 }
+impl dhttp::resolve::Publish for Resolver {
+    fn publish<'a>(
+        &'a self,
+        _: &mut dyn Iterator<Item = dhttp::resolve::EndpointAddr>,
+    ) -> dhttp::resolve::PublishFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
+}
 impl Resolve for Resolver {
     fn lookup<'a>(&'a self, name: &'a str, _: &'a str, _: Option<Family>) -> ResolveFuture<'a> {
         async move {
@@ -125,7 +133,7 @@ async fn acceptance() {
         .ephemeral_socket("127.0.0.1:0".parse().unwrap())
         .unwrap();
     let address = EndpointAddr::direct(socket.socket().local_addr().unwrap());
-    dhttp::resolve::Resolver::add(Arc::new(Resolver(address)));
+    dhttp::resolve::NameService::add(Arc::new(Resolver(address)));
     dhttp_api::init().await.unwrap();
     let ca = fs::read(root.join("ca.crt")).unwrap();
     qtls::RootCerts::set(

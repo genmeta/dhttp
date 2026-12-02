@@ -61,10 +61,21 @@ Prepare the OCSP staple before calling `Endpoint::load_from`. After renewal,
 ### Building this checkout
 
 This development branch uses the adjacent `dquic` and `h3x` checkouts.
-It requires the qprotocol change providing `Dock::bind_interface` and
-`SocketBinding::close`. From this workspace, run the authenticated transport
+It uses the upstream qdns API and Dock from dquic `a110877a`. From this workspace, run the authenticated transport
 tests with `cargo test --locked -p dhttp --test quic_roundtrip -- --include-ignored`.
 These tests generate temporary identities and use real UDP sockets on this machine.
+
+The checkout re-exports qdns as `dhttp::resolve`. Use `NameService::add` to
+register a service implementing both `Resolve` and `Publish`. Lookup-only
+services implement publication as a successful no-op. `SystemDNS` is the
+system backend. DHTTP installs the global Dock socket factory and close callback
+during network initialization.
+
+Dock chooses its STUN agent when a socket is created. If a family gains an
+agent after startup, DHTTP opens one additional binding per eligible interface
+address so LAN streams can continue on the original socket. Interface removal
+updates DHTTP's active binding list. Dock may retain the receiver and its routes
+until reception exits.
 
 ### Published Rust SDK (0.7.1)
 
@@ -223,7 +234,7 @@ validation. Android applications need `INTERNET` and `ACCESS_NETWORK_STATE`;
 embedders that do not initialize `ndk-context` must call
 `dhttp::set_android_context` before network initialization. Call
 `DhttpNetwork::global()?.resume().await` when a mobile app resumes to refresh
-its interface bindings. Use `restart_after_wake().await` on confirmed OS wake to retire old connections and rebuild interface sockets.
+its interface bindings. On system wake, the same incremental refresh preserves healthy sockets and streams.
 
 ```sh
 cargo test --locked --workspace --all-features -- --test-threads=1

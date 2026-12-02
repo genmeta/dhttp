@@ -28,7 +28,7 @@ pub struct NetworkBinding {
 pub struct DhttpNetwork {
     interfaces: interfaces::Interfaces,
     listeners: Mutex<HashMap<Arc<str>, Weak<Listener>>>,
-    pool: Arc<Mutex<Option<Connections>>>,
+    pool: Connections,
 }
 
 impl DhttpNetwork {
@@ -42,8 +42,8 @@ impl DhttpNetwork {
         NETWORK
             .get_or_try_init(|| async {
                 crate::trust::initialize()?;
-                let pool = Arc::new(Mutex::new(Some(Connections::new())));
-                let interfaces = interfaces::Interfaces::init(pool.clone()).await?;
+                let pool = Connections::new(connection::connect);
+                let interfaces = interfaces::Interfaces::init().await?;
                 Ok::<_, Error>(Self {
                     interfaces,
                     listeners: Mutex::new(HashMap::new()),
@@ -73,13 +73,12 @@ impl DhttpNetwork {
     /// Does not wait for STUN or guarantee Internet reachability, reconnect terminated
     /// connections, or replay HTTP requests. The original Tokio runtime must remain alive.
     pub async fn resume(&self) -> Result<()> {
-        self.interfaces.refresh(false).await
+        self.interfaces.refresh().await
     }
 
-    /// Rebuild this process's interface bindings after confirmed OS sleep.
-    /// Active exchanges end; the application decides how to resume them.
+    /// Refresh bindings after wake, preserving active streams just as on foregrounding.
     pub async fn restart_after_wake(&self) -> Result<()> {
-        self.interfaces.refresh(true).await
+        self.resume().await
     }
 
     // Independently loaded endpoints and existing connections share this name's service slot.
@@ -100,16 +99,9 @@ impl DhttpNetwork {
     fn register(
         &'static self,
         endpoint: &Endpoint,
-        mut quic: qconn::QuicEndpoint,
+        quic: qconn::QuicEndpoint,
         scopes: Scopes,
     ) -> std::result::Result<(), qconn::Error> {
-        quic.track_connections(move || {
-            self.pool
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|pool| pool.quic.clone())
-        });
         let endpoint = endpoint.clone();
         quic.listen(scopes, move |accepted| {
             if let Err(error) = self.accept(&endpoint, accepted) {

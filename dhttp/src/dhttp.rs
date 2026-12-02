@@ -16,9 +16,9 @@ pub use error::{Error, Result};
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 pub use network::{DhttpNetwork, NetworkBinding};
 pub use qconn::{Scope, Scopes};
+pub use qdns as resolve;
 pub use qprotocol::ArcAddrBook as AddressBook;
 pub use qrecovery::send::CancelStream;
-pub use qresolve as resolve;
 pub use qtls::{CertificateDer, HandshakeSummary, LocalAuthority, RemoteAuthority};
 
 /// Supply an application Context before network initialization on Android.

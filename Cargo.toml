@@ -32,7 +32,7 @@ qbase = { path = "../dquic/qbase", version = "0.7.0" }
 qconn = { path = "../dquic/qconnection", version = "0.9.0", package = "qconnection", features = ["ocsp-must-staple"] }
 qtransport = { path = "../dquic/qtransport", version = "0.1.0" }
 qprotocol = { path = "../dquic/qprotocol", version = "0.7.0" }
-qresolve = { path = "../dquic/qresolve", version = "0.9.0" }
+qdns = { path = "../dquic/qdns", version = "0.9.0" }
 qrecovery = { path = "../dquic/qrecovery", version = "0.7.0" }
 qtls = { path = "../dquic/qtls", version = "0.1.0", features = ["ocsp-must-staple"] }
 h3x = { path = "../h3x", version = "0.7.0" }

@@ -4,7 +4,7 @@ use crate::{Endpoint, Result, endpoint::handle_request, transport::QuicTransport
 use qrecovery::{recv::StopSending, send::CancelStream};
 use std::{
     hash::{Hash, Hasher},
-    sync::{Arc, Weak},
+    sync::Arc,
 };
 
 /// The local endpoint supplies credentials on a cache miss. Only its name participates in reuse.
@@ -37,30 +37,7 @@ impl Hash for ConnectionKey {
 
 pub(super) type H3 = h3x::H3Connection<QuicTransport>;
 
-/// One live HTTP/3 cache and all QUIC connections that can feed it, including anonymous peers.
-pub(super) struct Connections {
-    h3: h3x::Pool<ConnectionKey, QuicTransport, crate::Error>,
-    pub(super) quic: Arc<qconn::ConnectionSet>,
-}
-
-impl Connections {
-    pub(super) fn new() -> Self {
-        let quic = Arc::new(qconn::ConnectionSet::default());
-        let owner = Arc::downgrade(&quic);
-        let h3 = h3x::Pool::new(move |key, callback| connect(owner.clone(), key, callback));
-        Self { h3, quic }
-    }
-}
-
-impl Drop for Connections {
-    fn drop(&mut self) {
-        self.quic.close();
-    }
-}
-
-fn offline() -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::NotConnected, "network restarting")
-}
+pub(super) type Connections = h3x::Pool<ConnectionKey, QuicTransport, crate::Error>;
 
 impl DhttpNetwork {
     pub(crate) async fn get_connection(
@@ -69,15 +46,7 @@ impl DhttpNetwork {
         remote: Arc<str>,
     ) -> Result<H3> {
         let key = ConnectionKey { local, remote };
-        let pool = self
-            .pool
-            .lock()
-            .unwrap()
-            .as_ref()
-            .ok_or_else(offline)?
-            .h3
-            .clone();
-        let result = tokio::time::timeout(std::time::Duration::from_secs(30), pool.get(&key))
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), self.pool.get(&key))
             .await
             .map_err(std::io::Error::other)?;
         match &result {
@@ -96,23 +65,18 @@ impl DhttpNetwork {
         endpoint: &Endpoint,
         (remote, local, connection): qconn::Accepted,
     ) -> Result<()> {
-        let current = self.pool.lock().unwrap();
-        let pool = &current.as_ref().ok_or_else(offline)?.h3;
-        if let Some(error) = connection.close_reason() {
-            return Err(error.into());
-        }
         let key = remote.as_ref().map(|peer| ConnectionKey {
             local: Some(endpoint.clone()),
             remote: Arc::from(peer.name()),
         });
         let callback: h3x::UnreusableCallback<_> = match &key {
-            Some(key) => pool.on_unreusable(key.clone()),
+            Some(key) => self.pool.on_unreusable(key.clone()),
             None => Box::new(|_| {}),
         };
         let transport = QuicTransport::new(connection, Some(local), remote, h3x::Role::Server)?;
         let h3 = H3::new(transport, h3x::Settings::default(), callback)?;
         if let Some(key) = &key {
-            let _ = pool.insert(key.clone(), h3.clone());
+            let _ = self.pool.insert(key.clone(), h3.clone());
         }
         tokio::spawn(self.serve_connection(key, h3));
         Ok(())
@@ -152,23 +116,19 @@ impl DhttpNetwork {
                 }
             });
         }
-        if let Some(key) = key
-            && let Some(pool) = self.pool.lock().unwrap().as_ref()
-        {
-            pool.h3.remove_connection(&key, &h3);
+        if let Some(key) = key {
+            self.pool.remove_connection(&key, &h3);
         }
     }
 }
 
-async fn connect(
-    owner: Weak<qconn::ConnectionSet>,
+pub(super) async fn connect(
     key: ConnectionKey,
     on_unreusable: h3x::UnreusableCallback<QuicTransport>,
 ) -> Result<H3> {
     let network = DhttpNetwork::global()?;
     let identity = key.local.as_ref().map(|endpoint| endpoint.identity.clone());
-    let mut quic = crate::transport::configure_quic(qconn::QuicEndpoint::from(identity))?;
-    quic.track_connections(move || owner.upgrade());
+    let quic = crate::transport::configure_quic(qconn::QuicEndpoint::from(identity))?;
     tracing::trace!(peers = ?key.names(), "outgoing QUIC handshake started");
     let (local, remote, connection) = quic.connect(key.remote.to_string()).await?;
     tracing::trace!(local = ?local.as_ref().map(qtls::LocalAuthority::name), remote = %remote.name(),

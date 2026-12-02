@@ -292,3 +292,59 @@ fn identical_ipv6_link_local_addresses_keep_distinct_interface_scopes() {
         assert_eq!(addr.scope_id(), key.index);
     }
 }
+
+#[tokio::test]
+async fn late_bootstrap_adds_one_binding_and_returning_interface_reuses_it() {
+    let topology = qprotocol::topology::Topology::new(
+        Arc::new(qprotocol::StunProtocol::new()),
+        Arc::new(qprotocol::ForwardProtocol::new()),
+        Arc::new(qprotocol::QuicProtocol::new()),
+    );
+    let dock = Dock::new(Arc::new(topology));
+    // Model two devices with the same private address using local UDP sockets.
+    let indices = Arc::new(std::sync::Mutex::new(Vec::new()));
+    dock.with_socket_factory(Arc::new({
+        let indices = indices.clone();
+        move |_| {
+            indices.lock().unwrap().push(BIND_INDEX.with(|i| *i));
+            UdpSocket::bind("127.0.0.1:0".parse().unwrap(), 0)
+        }
+    }));
+    let desired: HashSet<_> = [7, 11]
+        .into_iter()
+        .map(|index| InterfaceAddress {
+            name: format!("nic{index}"),
+            index,
+            hw_addr: String::new(),
+            addr: "192.0.2.1:0".parse().unwrap(),
+        })
+        .collect();
+    let mut bindings = Vec::new();
+    let (tx, snapshot) = watch::channel(Vec::new());
+    let scan = |bindings: &mut Vec<Binding>, desired: &HashSet<_>| {
+        assert!(!reconcile(&dock, bindings, &tx, desired).unwrap());
+    };
+    scan(&mut bindings, &desired);
+    let first = snapshot.borrow().clone();
+    assert_eq!(first.len(), 2);
+    let agent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let SocketAddr::V4(agent_addr) = agent.local_addr().unwrap() else {
+        unreachable!()
+    };
+    dock.bootstrap4([agent_addr]);
+    scan(&mut bindings, &desired);
+    assert_eq!(snapshot.borrow().len(), 4);
+    scan(&mut bindings, &HashSet::new());
+    assert!(snapshot.borrow().is_empty());
+    scan(&mut bindings, &desired);
+    assert_eq!(snapshot.borrow().len(), 4);
+    for (bound, original) in first {
+        assert!(Weak::ptr_eq(
+            &original,
+            &Arc::downgrade(&dock.find_socket(bound.address).unwrap())
+        ));
+    }
+    let mut used = indices.lock().unwrap().clone();
+    used.sort_unstable();
+    assert_eq!(used, [7, 7, 11, 11]);
+}

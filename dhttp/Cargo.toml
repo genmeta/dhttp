@@ -26,7 +26,7 @@ qbase = { workspace = true }
 qconn = { workspace = true }
 qtransport = { workspace = true }
 qprotocol = { workspace = true }
-qresolve.workspace = true
+qdns.workspace = true
 qrecovery = { workspace = true }
 netwatcher.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "sync", "rt", "time"] }

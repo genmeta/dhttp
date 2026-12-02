@@ -228,6 +228,14 @@ impl std::fmt::Display for PeerResolver {
         f.write_str("SDK explicit peers")
     }
 }
+impl dhttp::resolve::Publish for PeerResolver {
+    fn publish<'a>(
+        &'a self,
+        _: &mut dyn Iterator<Item = dhttp::resolve::EndpointAddr>,
+    ) -> dhttp::resolve::PublishFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
+}
 impl dhttp::resolve::Resolve for PeerResolver {
     fn lookup<'a>(
         &'a self,
@@ -279,8 +287,8 @@ pub async fn init(peers: Vec<(String, String)>, roots: Option<Vec<u8>>) -> Resul
         }
     }
     INSTALLED.call_once(|| {
-        dhttp::resolve::Resolver::add(Arc::new(dhttp::resolve::SystemResolver));
-        dhttp::resolve::Resolver::add(Arc::new(PeerResolver));
+        dhttp::resolve::NameService::add(Arc::new(dhttp::resolve::SystemDNS));
+        dhttp::resolve::NameService::add(Arc::new(PeerResolver));
     });
     PEERS.write().unwrap().extend(peers);
     Ok(())

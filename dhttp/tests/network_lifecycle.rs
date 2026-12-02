@@ -12,11 +12,19 @@ use std::sync::{
 struct TestResolver {
     calls: AtomicUsize,
     started: tokio::sync::Notify,
-    cancelled: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 impl std::fmt::Display for TestResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("test resolver")
+    }
+}
+impl dhttp::resolve::Publish for TestResolver {
+    fn publish<'a>(
+        &'a self,
+        _: &mut dyn Iterator<Item = dhttp::resolve::EndpointAddr>,
+    ) -> dhttp::resolve::PublishFuture<'a> {
+        Box::pin(async { Ok(()) })
     }
 }
 impl Resolve for TestResolver {
@@ -24,9 +32,9 @@ impl Resolve for TestResolver {
         self.calls.fetch_add(1, Ordering::SeqCst);
         async move {
             if name == "sleep.dhttp.net" {
-                let _dropped = scopeguard::guard((), |_| self.cancelled.notify_one());
                 self.started.notify_one();
-                std::future::pending::<()>().await;
+                self.release.notified().await;
+                return Ok(futures::stream::empty().boxed());
             }
             Ok(futures::stream::iter([(
                 Source::System,
@@ -47,9 +55,9 @@ async fn network_initializes_once() {
     let resolver = Arc::new(TestResolver {
         calls: AtomicUsize::new(0),
         started: Default::default(),
-        cancelled: Default::default(),
+        release: Default::default(),
     });
-    Resolver::add(resolver.clone());
+    NameService::add(resolver.clone());
     let dock = qprotocol::Dock::global();
     let temporary = dock
         .ephemeral_socket("127.0.0.1:0".parse().unwrap())
@@ -72,7 +80,7 @@ async fn network_initializes_once() {
         AddressBook::global().mdns_query(temporary_bound.ip()),
         Some(temporary_bound)
     );
-    let records = Resolver::get()
+    let records = NameService::get()
         .lookup("injected.test", "", None)
         .await
         .unwrap()
@@ -94,7 +102,7 @@ async fn network_initializes_once() {
         .iter()
         .map(|ep| dock.find_socket(ep.addr()).unwrap())
         .collect();
-    // Both callers have already borrowed the old pool. DNS will never complete by itself.
+    // Both callers have already borrowed the old pool. keep DNS pending across a foreground refresh.
     let request = || {
         std::future::IntoFuture::into_future(
             dhttp::Anonymous.get("https://sleep~/".parse().unwrap()),
@@ -108,24 +116,27 @@ async fn network_initializes_once() {
     let mut waiter = request();
     assert!(futures::poll!(&mut waiter).is_pending());
     network.restart_after_wake().await.unwrap();
-    tokio::time::timeout(limit, async {
-        assert!(first.await.unwrap().is_err());
-        assert!(waiter.await.is_err());
-        resolver.cancelled.notified().await;
-    })
-    .await
-    .expect("closing the old pool must release the dial, DNS task and waiters");
+    assert!(!first.is_finished());
+    assert!(futures::poll!(&mut waiter).is_pending());
+    drop(waiter);
     assert_eq!(
         resolver.calls.load(Ordering::SeqCst),
         2,
-        "the old waiter must not dial on the new network"
+        "refresh must preserve the in-flight lookup"
+    );
+    resolver.release.notify_one();
+    assert!(
+        tokio::time::timeout(limit, first)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
     );
     let after = network::loopback_endpoints();
     assert!(!after.is_empty());
     for socket in old {
         assert!(
-            !dock
-                .find_socket(socket.local_addr().unwrap())
+            dock.find_socket(socket.local_addr().unwrap())
                 .is_some_and(|live| Arc::ptr_eq(&socket, &live))
         );
     }

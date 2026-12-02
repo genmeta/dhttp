@@ -40,6 +40,14 @@ impl fmt::Display for ApplicationResolver {
     }
 }
 
+impl dhttp::resolve::Publish for ApplicationResolver {
+    fn publish<'a>(
+        &'a self,
+        _: &mut dyn Iterator<Item = dhttp::resolve::EndpointAddr>,
+    ) -> dhttp::resolve::PublishFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
+}
 impl Resolve for ApplicationResolver {
     fn lookup<'a>(
         &'a self,
@@ -51,7 +59,7 @@ impl Resolve for ApplicationResolver {
             // The application routes bootstrap names before invoking its H3 DNS client.
             if !hostname.ends_with(dhttp_identity::name::DhttpName::SUFFIX) {
                 self.system_calls.fetch_add(1, Ordering::SeqCst);
-                return dhttp::resolve::SystemResolver
+                return dhttp::resolve::SystemDNS
                     .lookup(hostname, servname, family)
                     .await;
             }
@@ -83,8 +91,8 @@ impl Resolve for ApplicationResolver {
                 .to_bytes();
             let address = std::str::from_utf8(&body).unwrap().parse().unwrap();
             Ok(futures::stream::iter([(
-                Source::H3 {
-                    server: Arc::from(self.origin.authority().unwrap().as_str()),
+                Source::Doh {
+                    url: Arc::from(self.origin.to_string()),
                 },
                 EndpointAddr::direct(address),
             )])
@@ -210,7 +218,7 @@ async fn global_resolver_bootstraps_h3_lookup_and_keeps_origin_ports() {
 
     let calls = Arc::new(AtomicUsize::new(0));
     let system_calls = Arc::new(AtomicUsize::new(0));
-    dhttp::resolve::Resolver::add(Arc::new(ApplicationResolver {
+    dhttp::resolve::NameService::add(Arc::new(ApplicationResolver {
         client: client.clone(),
         origin: format!("https://localhost:{}/lookup", addresses[0].port())
             .parse()
