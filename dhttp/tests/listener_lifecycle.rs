@@ -75,6 +75,16 @@ async fn listener_registers_service_and_releases_it_on_exit() {
     // This test binary has one test and sets the home before starting network tasks.
     unsafe { std::env::set_var("DHTTP_HOME", &root) };
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let key = ssl.join("privkey.pem");
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            matches!(Endpoint::load("test").await, Err(Error::Home { path, .. }) if path == key)
+        );
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o400)).unwrap();
+    }
     let endpoint = Endpoint::load("TEST").await.unwrap();
     assert_eq!(endpoint.name(), "test.dhttp.net");
     assert!(matches!(
@@ -94,13 +104,13 @@ async fn listener_registers_service_and_releases_it_on_exit() {
         .unwrap();
     assert!(
         qconn::ServerRegistry::global()
-            .get(endpoint.name())
+            .get(Some(endpoint.name()))
             .is_some()
     );
     drop(unpolled);
     assert!(
         qconn::ServerRegistry::global()
-            .get(endpoint.name())
+            .get(Some(endpoint.name()))
             .is_none()
     );
     let listening = tokio::spawn({
@@ -116,7 +126,7 @@ async fn listener_registers_service_and_releases_it_on_exit() {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if qconn::ServerRegistry::global()
-                .get(endpoint.name())
+                .get(Some(endpoint.name()))
                 .is_some()
             {
                 break;
@@ -139,7 +149,10 @@ async fn listener_registers_service_and_releases_it_on_exit() {
     });
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if qconn::ServerRegistry::global().get(other.name()).is_some() {
+            if qconn::ServerRegistry::global()
+                .get(Some(other.name()))
+                .is_some()
+            {
                 break;
             }
             tokio::task::yield_now().await;
@@ -148,9 +161,11 @@ async fn listener_registers_service_and_releases_it_on_exit() {
     .await
     .unwrap();
     let first = qconn::ServerRegistry::global()
-        .get(endpoint.name())
+        .get(Some(endpoint.name()))
         .unwrap();
-    let second = qconn::ServerRegistry::global().get(other.name()).unwrap();
+    let second = qconn::ServerRegistry::global()
+        .get(Some(other.name()))
+        .unwrap();
     for listener in [&first, &second] {
         assert_eq!(
             listener
@@ -171,7 +186,7 @@ async fn listener_registers_service_and_releases_it_on_exit() {
         parameters,
         Box::new(qbase::sid::handy::DemandConcurrency),
         qconn::ArcReliableFrames::with_capacity(0),
-        None,
+        Default::default(),
     );
     let connection = qconn::ArcConnection::new(
         Bytes::from_static(b"h2"),
@@ -187,7 +202,7 @@ async fn listener_registers_service_and_releases_it_on_exit() {
     assert!(std::sync::Arc::ptr_eq(
         &first,
         &qconn::ServerRegistry::global()
-            .get(endpoint.name())
+            .get(Some(endpoint.name()))
             .unwrap()
     ));
     assert!(first.scopes.contains(Scope::Loopback));
@@ -211,7 +226,7 @@ async fn listener_registers_service_and_releases_it_on_exit() {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if qconn::ServerRegistry::global()
-                .get(endpoint.name())
+                .get(Some(endpoint.name()))
                 .is_none()
             {
                 break;
@@ -224,7 +239,10 @@ async fn listener_registers_service_and_releases_it_on_exit() {
     other_listening.abort();
     let _ = other_listening.await;
     tokio::time::timeout(Duration::from_secs(2), async {
-        while qconn::ServerRegistry::global().get(other.name()).is_some() {
+        while qconn::ServerRegistry::global()
+            .get(Some(other.name()))
+            .is_some()
+        {
             tokio::task::yield_now().await;
         }
     })

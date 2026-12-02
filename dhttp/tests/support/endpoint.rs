@@ -1,6 +1,6 @@
 /// In-memory credentials for tests that do not perform a TLS handshake.
 pub fn named(name: &str) -> crate::Endpoint {
-    let name = dhttp_home::normalize_name(name).unwrap();
+    let name = crate::normalize_name(name).unwrap();
     let generated = rcgen::generate_simple_self_signed(vec![name.clone()]).unwrap();
     let identity = qbase::endpoint::Endpoint::new(
         &name,

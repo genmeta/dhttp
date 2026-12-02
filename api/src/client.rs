@@ -156,7 +156,7 @@ impl Client {
 /// the standard http::Request instead of a second message representation.
 #[derive(Default)]
 pub struct RequestOptions {
-    pub expected_remote_owner_hash: Option<dhttp_home::certificate::OwnerHash>,
+    pub expected_remote_owner_hash: Option<dhttp::OwnerHash>,
     /// Total exchange deadline, including upload and response consumption.
     /// None leaves duration under caller control.
     pub timeout: Option<Duration>,

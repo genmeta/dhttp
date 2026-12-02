@@ -14,7 +14,7 @@ use dhttp::resolve::{EndpointAddr, Family, Resolve, ResolveFuture, Source};
 use dhttp::{Body, DhttpNetwork, Endpoint, HandshakeSummary, RemoteAuthority, Scope};
 use futures::{FutureExt, StreamExt};
 use http_body_util::{BodyExt, Full};
-use qprotocol::{Dock, UdpSocket};
+use qprotocol::Dock;
 
 #[path = "support/credentials.rs"]
 mod credentials;
@@ -49,7 +49,7 @@ impl Resolve for ApplicationResolver {
     ) -> ResolveFuture<'a> {
         async move {
             // The application routes bootstrap names before invoking its H3 DNS client.
-            if !hostname.ends_with(dhttp_home::DHTTP_SUFFIX) {
+            if !hostname.ends_with(dhttp_identity::name::DhttpName::SUFFIX) {
                 self.system_calls.fetch_add(1, Ordering::SeqCst);
                 return dhttp::resolve::SystemResolver
                     .lookup(hostname, servname, family)
@@ -137,22 +137,17 @@ async fn global_resolver_bootstraps_h3_lookup_and_keeps_origin_ports() {
     .unwrap();
 
     // Distinct actual sockets expose lost ports and keep the test off public networks.
-    let sockets = (0..3)
+    let sockets: Vec<_> = (0..3)
         .map(|_| {
-            let socket = Arc::new(UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap());
-            Dock::global().add(socket.clone()).unwrap().unwrap();
-            socket
+            Dock::global()
+                .ephemeral_socket("127.0.0.1:0".parse().unwrap())
+                .unwrap()
         })
-        .collect::<Vec<_>>();
-    let addresses = sockets
+        .collect();
+    let addresses: Vec<_> = sockets
         .iter()
-        .map(|socket| socket.local_addr().unwrap())
-        .collect::<Vec<_>>();
-    let _sockets = scopeguard::guard(sockets, |sockets| {
-        for socket in sockets {
-            Dock::global().remove(&socket);
-        }
-    });
+        .map(|binding| binding.socket().local_addr().unwrap())
+        .collect();
     let origin = endpoint(&root, "origin", "localhost");
     let server = endpoint(&root, "server", "server.dhttp.net");
     let client = endpoint(&root, "client", "client.dhttp.net");
@@ -200,9 +195,11 @@ async fn global_resolver_bootstraps_h3_lookup_and_keeps_origin_ports() {
     });
     let _server = scopeguard::guard(server_listener, |task| task.abort());
     tokio::time::timeout(Duration::from_secs(3), async {
-        while qconn::ServerRegistry::global().get("localhost").is_none()
+        while qconn::ServerRegistry::global()
+            .get(Some("localhost"))
+            .is_none()
             || qconn::ServerRegistry::global()
-                .get("server.dhttp.net")
+                .get(Some("server.dhttp.net"))
                 .is_none()
         {
             tokio::task::yield_now().await;

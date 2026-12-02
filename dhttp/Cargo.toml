@@ -12,22 +12,12 @@ categories.workspace = true
 [lib]
 path = "src/dhttp.rs"
 
-[features]
-default = []
-online-identity = ["dhttp-home/ocsp"]
-access = ["dep:dhttp-access"]
-log = ["dep:dhttp-log"]
-access-cli = ["access", "dhttp-access/cli"]
-access-http = ["access", "dhttp-access/http"]
-access-orm = ["access", "dhttp-access/orm"]
-access-migration = ["access-orm", "dhttp-access/migration"]
-access-peg-trace = ["access", "dhttp-access/peg-trace"]
-
 [dependencies]
 rustls = { workspace = true, features = ["ring", "std"] }
 bytes.workspace = true
 futures.workspace = true
-dhttp-home = { workspace = true, features = ["ssl"] }
+dhttp-identity.workspace = true
+dirs.workspace = true
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
@@ -37,7 +27,6 @@ qconn = { workspace = true }
 qtransport = { workspace = true }
 qprotocol = { workspace = true }
 qresolve.workspace = true
-qudp.workspace = true
 qrecovery = { workspace = true }
 netwatcher.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "sync", "rt", "time"] }
@@ -46,8 +35,6 @@ tracing.workspace = true
 tower = { version = "0.5", features = ["util"] }
 scopeguard = "1"
 qtls = { workspace = true }
-dhttp-access = { workspace = true, optional = true }
-dhttp-log = { workspace = true, optional = true }
 
 [build-dependencies]
 rustls-pemfile = "2"

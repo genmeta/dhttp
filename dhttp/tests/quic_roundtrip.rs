@@ -13,7 +13,7 @@ use dhttp::resolve::{EndpointAddr, Family, Resolve, ResolveFuture, Source};
 use dhttp::{Body, DhttpNetwork, Endpoint, HandshakeSummary, RemoteAuthority, Scope};
 use futures::{FutureExt, StreamExt};
 use http_body_util::{BodyExt, Full};
-use qprotocol::{Dock, UdpSocket};
+use qprotocol::Dock;
 use tokio::io::AsyncWriteExt;
 
 #[derive(Debug)]
@@ -64,12 +64,10 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
     unsafe { std::env::set_var("DHTTP_HOME", &root) };
 
     // Give the in-process server a distinct UDP address so discovery creates a real path.
-    let peer = Arc::new(UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap());
-    let address = EndpointAddr::direct(peer.local_addr().unwrap());
-    Dock::global().add(peer.clone()).unwrap().unwrap();
-    let _peer = scopeguard::guard(peer, |peer| {
-        Dock::global().remove(&peer);
-    });
+    let peer = Dock::global()
+        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
+        .unwrap();
+    let address = EndpointAddr::direct(peer.socket().local_addr().unwrap());
     DhttpNetwork::init().await.unwrap();
     // Sources can be registered independently of network startup.
     let resolutions = Arc::new(AtomicUsize::new(0));
@@ -84,7 +82,7 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
     assert!(!Dock::global().is_empty());
     assert!(
         qconn::ServerRegistry::global()
-            .get("client.dhttp.net")
+            .get(Some("client.dhttp.net"))
             .is_none()
     );
 
@@ -92,7 +90,9 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
     assert_eq!(server.name(), "server.dhttp.net");
     // Listening must use the credentials retained by Endpoint::load.
     let loaded_authority = server.local_authority().unwrap();
-    fs::remove_dir_all(root.join("server")).unwrap();
+    let renewed = root.join("renewed/server");
+    fs::create_dir(root.join("renewed")).unwrap();
+    fs::rename(root.join("server"), &renewed).unwrap();
     assert_eq!(
         server.local_authority().unwrap().certificates(),
         loaded_authority.certificates()
@@ -132,7 +132,7 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
     });
     tokio::time::timeout(Duration::from_secs(3), async {
         while qconn::ServerRegistry::global()
-            .get("server.dhttp.net")
+            .get(Some("server.dhttp.net"))
             .is_none()
         {
             assert!(
@@ -144,6 +144,17 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
     })
     .await
     .unwrap();
+    let previous_registration = Arc::downgrade(
+        &qconn::ServerRegistry::global()
+            .get(Some(server.name()))
+            .unwrap(),
+    );
+    let server = server.reload_from(&renewed).await.unwrap();
+    assert!(
+        previous_registration.upgrade().is_none(),
+        "staple reload must release the old TLS registration"
+    );
+
     let client = Endpoint::load("client").await.unwrap();
     let same_name = Endpoint::load("client").await.unwrap();
     // A fresh connection and later listeners must also use the loaded credentials.
@@ -322,14 +333,22 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
         reverse.into_body().collect().await.unwrap().to_bytes(),
         "reverse"
     );
+    let (started, mut pending) = tokio::sync::mpsc::unbounded_channel();
     let replacement = tokio::spawn(async move {
         server
             .listen(
                 Scope::Loopback.into(),
-                tower::service_fn(|_: http::Request<Body>| async {
-                    Ok::<_, dhttp::BoxError>(http::Response::new(Full::new(Bytes::from_static(
-                        b"replacement",
-                    ))))
+                tower::service_fn(move |request: http::Request<Body>| {
+                    let started = started.clone();
+                    async move {
+                        if request.uri().path() == "/during-wake" {
+                            started.send(())?;
+                            request.into_body().collect().await?;
+                        }
+                        Ok::<_, dhttp::BoxError>(http::Response::new(Full::new(
+                            Bytes::from_static(b"replacement"),
+                        )))
+                    }
                 }),
             )
             .await
@@ -352,6 +371,44 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
         resolutions.load(Ordering::SeqCst),
         2,
         "bidirectional requests and listener replacement must reuse the named connection"
+    );
+    // Keep named and anonymous exchanges open until a confirmed system wake.
+    let uri: dhttp::Uri = "https://server~/during-wake".parse().unwrap();
+    let (_named_writer, named_response) = client.post(uri.clone()).write("partial").await.unwrap();
+    let (_anonymous_writer, anonymous_response) =
+        dhttp::Anonymous.post(uri).write("partial").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        assert!(pending.recv().await.is_some());
+        assert!(pending.recv().await.is_some());
+    })
+    .await
+    .unwrap();
+    DhttpNetwork::global()
+        .unwrap()
+        .restart_after_wake()
+        .await
+        .unwrap();
+    let (named, anonymous) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(named_response, anonymous_response)
+    })
+    .await
+    .unwrap();
+    assert!(named.is_err() && anonymous.is_err());
+    let next = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.get("https://server~/after-wake".parse().unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        next.into_body().collect().await.unwrap().to_bytes(),
+        "replacement"
+    );
+    assert_eq!(
+        resolutions.load(Ordering::SeqCst),
+        3,
+        "next request performs one fresh handshake"
     );
     // An anonymous client still rejects a peer without credentials for the target name.
     let wrong = Endpoint::load("wrong").await.unwrap();
@@ -382,7 +439,7 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
     let _ = client_listener.await;
     assert!(
         qconn::ServerRegistry::global()
-            .get("server.dhttp.net")
+            .get(Some("server.dhttp.net"))
             .is_none()
     );
     assert!(!Dock::global().is_empty());
@@ -390,7 +447,7 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
 
 async fn wait_listener(name: &str) {
     tokio::time::timeout(Duration::from_secs(3), async {
-        while qconn::ServerRegistry::global().get(name).is_none() {
+        while qconn::ServerRegistry::global().get(Some(name)).is_none() {
             tokio::task::yield_now().await;
         }
     })

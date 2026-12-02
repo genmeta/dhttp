@@ -2,43 +2,20 @@ use super::*;
 use std::collections::HashMap;
 
 #[test]
-fn pool_keys_share_named_peers_across_directions_and_separate_anonymous_peers() {
-    let local: Arc<str> = Arc::from("alice.dhttp.net");
-    let remote: Arc<str> = Arc::from("bob.dhttp.net");
-    let mut entries = HashMap::from([(
-        ConnectionKey::Incoming {
-            local: local.clone(),
-            remote: Some(remote.clone()),
-        },
-        "named",
-    )]);
-    assert_eq!(
-        entries.get(&ConnectionKey::Outgoing {
-            local: Some(crate::endpoint::test_support::named("alice")),
-            remote: Arc::from("bob.dhttp.net"),
-        }),
-        Some(&"named"),
-    );
-    entries.insert(
-        ConnectionKey::Incoming {
-            local: local.clone(),
-            remote: None,
-        },
-        "anonymous peer",
-    );
-    entries.insert(
-        ConnectionKey::Outgoing {
-            local: None,
-            remote: local,
-        },
-        "anonymous local",
-    );
-    assert_eq!(entries.len(), 3);
+fn same_names_reuse_one_entry_across_handles_and_anonymous_clients_are_distinct() {
+    let key = |local| ConnectionKey {
+        local,
+        remote: Arc::from("bob.dhttp.net"),
+    };
+    let named = || key(Some(crate::endpoint::test_support::named("alice")));
+    let entries = HashMap::from([(named(), "named"), (key(None), "anonymous")]);
+    assert_eq!(entries.get(&named()), Some(&"named"));
+    assert_eq!(entries.get(&key(None)), Some(&"anonymous"));
 }
 
 #[test]
 fn different_origin_ports_do_not_share_connections() {
-    let key = |remote: &str| ConnectionKey::Outgoing {
+    let key = |remote: &str| ConnectionKey {
         local: Some(crate::endpoint::test_support::named("alice")),
         remote: Arc::from(remote),
     };

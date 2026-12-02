@@ -8,7 +8,7 @@ use futures::{FutureExt, StreamExt};
 use http::{HeaderMap, Method};
 use http_body::Frame;
 use http_body_util::{BodyExt, Full, StreamBody};
-use qprotocol::{Dock, UdpSocket};
+use qprotocol::Dock;
 use std::{fmt, fs, sync::Arc, time::Duration};
 
 #[path = "../../dhttp/tests/support/credentials.rs"]
@@ -121,12 +121,10 @@ async fn acceptance() {
         ],
     );
     let original_home = std::env::var_os("DHTTP_HOME");
-    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap());
-    let address = EndpointAddr::direct(socket.local_addr().unwrap());
-    Dock::global().add(socket.clone()).unwrap().unwrap();
-    let _socket = scopeguard::guard(socket, |socket| {
-        Dock::global().remove(&socket);
-    });
+    let socket = Dock::global()
+        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
+        .unwrap();
+    let address = EndpointAddr::direct(socket.socket().local_addr().unwrap());
     dhttp::resolve::Resolver::add(Arc::new(Resolver(address)));
     dhttp_api::init().await.unwrap();
     let ca = fs::read(root.join("ca.crt")).unwrap();
@@ -270,7 +268,7 @@ async fn acceptance() {
     // A pin is checked on an already pooled connection before sending anything.
     let options = RequestOptions {
         expected_remote_owner_hash: Some(
-            dhttp_home::certificate::OwnerHash::try_from("f".repeat(64).as_str()).unwrap(),
+            dhttp::OwnerHash::try_from("f".repeat(64).as_str()).unwrap(),
         ),
         ..Default::default()
     };

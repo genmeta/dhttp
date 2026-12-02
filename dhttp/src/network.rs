@@ -2,20 +2,19 @@
 mod connection;
 mod interfaces;
 
-use crate::{Body, BoxError, Endpoint, Error, Result, transport::QuicTransport};
-use connection::{ConnectionKey, H3, connect, serve_connection};
+use crate::{Body, BoxError, Endpoint, Error, Result};
+use connection::Connections;
 use qconn::Scopes;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{Arc, Mutex, Weak},
 };
 
 pub(crate) type BoxService =
     tower::util::BoxCloneService<http::Request<Body>, http::Response<Body>, BoxError>;
 
 static NETWORK: tokio::sync::OnceCell<DhttpNetwork> = tokio::sync::OnceCell::const_new();
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+type Listener = Mutex<Option<BoxService>>;
 
 /// A live local binding owned by the DHTTP network.
 /// Consumers can use this snapshot to synchronize discovery resources without
@@ -28,8 +27,8 @@ pub struct NetworkBinding {
 
 pub struct DhttpNetwork {
     interfaces: interfaces::Interfaces,
-    listeners: Mutex<HashMap<Arc<str>, BoxService>>,
-    pool: h3x::Pool<ConnectionKey, QuicTransport, Error>,
+    listeners: Mutex<HashMap<Arc<str>, Weak<Listener>>>,
+    pool: Arc<Mutex<Option<Connections>>>,
 }
 
 impl DhttpNetwork {
@@ -43,11 +42,12 @@ impl DhttpNetwork {
         NETWORK
             .get_or_try_init(|| async {
                 crate::trust::initialize()?;
-                let interfaces = interfaces::Interfaces::init().await?;
+                let pool = Arc::new(Mutex::new(Some(Connections::new())));
+                let interfaces = interfaces::Interfaces::init(pool.clone()).await?;
                 Ok::<_, Error>(Self {
                     interfaces,
                     listeners: Mutex::new(HashMap::new()),
-                    pool: h3x::Pool::new(connect),
+                    pool,
                 })
             })
             .await
@@ -65,36 +65,57 @@ impl DhttpNetwork {
         self.interfaces.active_bindings()
     }
 
-    /// Refresh network resources after device wake or application foregrounding.
+    /// Refresh network resources after foregrounding or an interface change.
     /// No preceding suspend call is required. State changes are serialized with interface polling.
     /// Returns after refreshing the interface watcher and scanning current bindings,
-    /// preserving live sockets and their ports, and scheduling immediate STUN refreshes.
+    /// preserving live sockets and their ports. Dock maintains NAT mappings in the background.
     /// Individual binding failures are logged and retried by periodic maintenance.
     /// Does not wait for STUN or guarantee Internet reachability, reconnect terminated
     /// connections, or replay HTTP requests. The original Tokio runtime must remain alive.
     pub async fn resume(&self) -> Result<()> {
-        self.interfaces.resume().await
+        self.interfaces.refresh(false).await
     }
 
-    pub(crate) async fn get_connection(
-        &'static self,
-        local: Option<Endpoint>,
-        remote: Arc<str>,
-    ) -> Result<H3> {
-        let key = ConnectionKey::Outgoing { local, remote };
-        let result = tokio::time::timeout(CONNECT_TIMEOUT, self.pool.get(&key))
-            .await
-            .map_err(std::io::Error::other)?;
-        match &result {
-            Ok(h3) => tracing::trace!(
-                local = ?h3.transport().handshake.local.as_ref().map(qtls::LocalAuthority::name),
-                remote = ?h3.transport().handshake.remote.as_ref().map(qtls::RemoteAuthority::name),
-                paths = ?h3.transport().connection.validated_paths(),
-                "HTTP/3 connection ready for outgoing request"
-            ),
-            Err(error) => tracing::trace!(%error, "HTTP/3 connection acquisition failed"),
+    /// Rebuild this process's interface bindings after confirmed OS sleep.
+    /// Active exchanges end; the application decides how to resume them.
+    pub async fn restart_after_wake(&self) -> Result<()> {
+        self.interfaces.refresh(true).await
+    }
+
+    // Independently loaded endpoints and existing connections share this name's service slot.
+    fn listener(&self, name: &str) -> Arc<Listener> {
+        let mut names = self.listeners.lock().unwrap();
+        if let Some(slot) = names.get(name).and_then(Weak::upgrade) {
+            return slot;
         }
-        result
+        // Reclaim unused local names before growing the registry.
+        if names.len() == names.capacity() {
+            names.retain(|_, slot| slot.strong_count() != 0);
+        }
+        let slot = Arc::new(Mutex::new(None));
+        names.insert(Arc::from(name), Arc::downgrade(&slot));
+        slot
+    }
+
+    fn register(
+        &'static self,
+        endpoint: &Endpoint,
+        mut quic: qconn::QuicEndpoint,
+        scopes: Scopes,
+    ) -> std::result::Result<(), qconn::Error> {
+        quic.track_connections(move || {
+            self.pool
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|pool| pool.quic.clone())
+        });
+        let endpoint = endpoint.clone();
+        quic.listen(scopes, move |accepted| {
+            if let Err(error) = self.accept(&endpoint, accepted) {
+                tracing::debug!(endpoint = endpoint.name(), %error, "HTTP/3 setup failed");
+            }
+        })
     }
 
     pub(crate) async fn listen(
@@ -105,54 +126,25 @@ impl DhttpNetwork {
     ) -> Result<crate::ListenFuture> {
         let quic =
             crate::transport::configure_quic(qconn::QuicEndpoint::from(endpoint.identity.clone()))?;
-        let name: Arc<str> = Arc::from(endpoint.name());
+        let name = endpoint.name().to_owned();
+        let slot = self.listener(&name);
         {
-            let mut listeners = self.listeners.lock().unwrap();
-            if listeners.contains_key(&name) {
+            let mut registered = slot.lock().unwrap();
+            if registered.is_some() {
                 return Err(Error::AlreadyListening);
             }
-            if qconn::ServerRegistry::global().get(&name).is_some() {
-                return Err(Error::NameInUse {
-                    name: name.to_string(),
-                });
+            if qconn::ServerRegistry::global().get(Some(&name)).is_some() {
+                return Err(Error::NameInUse { name });
             }
-            quic.listen(scopes, {
-                let name = name.clone();
-                move |(remote, local, connection)| {
-                    tracing::trace!(
-                        local = %local.name(),
-                        remote = ?remote.as_ref().map(qtls::RemoteAuthority::name),
-                        paths = ?connection.validated_paths(),
-                        "incoming QUIC handshake completed"
-                    );
-                    let key = ConnectionKey::Incoming {
-                        local: name.clone(),
-                        remote: remote.as_ref().map(|authority| Arc::from(authority.name())),
-                    };
-                    let on_unreusable = self.pool.on_unreusable(key.clone());
-                    let connection =
-                        QuicTransport::new(connection, Some(local), remote, h3x::Role::Server)
-                            .and_then(|transport| {
-                                H3::new(transport, h3x::Settings::default(), on_unreusable)
-                                    .map_err(Error::from)
-                            });
-                    let h3 = match connection {
-                        Ok(h3) => h3,
-                        Err(error) => {
-                            tracing::debug!(endpoint = %name, %error, "HTTP/3 setup failed");
-                            return;
-                        }
-                    };
-                    let _ = self.pool.insert(key.clone(), h3.clone());
-                    tokio::spawn(serve_connection(self, key, h3));
-                }
-            })?;
-            listeners.insert(name.clone(), service);
+            self.register(endpoint, quic, scopes)?;
+            *registered = Some(service);
         }
-        let cleanup = scopeguard::guard(name.clone(), |name| {
-            let mut listeners = self.listeners.lock().unwrap();
-            listeners.remove(&name);
-            qconn::ServerRegistry::global().remove(&name);
+        let cleanup = scopeguard::guard(slot, move |slot| {
+            let _retired_service = {
+                let mut registered = slot.lock().unwrap();
+                qconn::ServerRegistry::global().remove(&name);
+                registered.take()
+            };
         });
         Ok(Box::pin(async move {
             let _cleanup = cleanup;
@@ -195,13 +187,11 @@ impl Endpoint {
         )
         .map_err(std::io::Error::other)?;
         let network = DhttpNetwork::global()?;
-        let listeners = network
-            .listeners
-            .lock()
-            .map_err(|_| std::io::Error::other("listener registry poisoned"))?;
-        if listeners.contains_key(self.name()) {
+        let slot = network.listener(self.name());
+        let service = slot.lock().unwrap();
+        if service.is_some() {
             let registered = qconn::ServerRegistry::global()
-                .get(self.name())
+                .get(Some(self.name()))
                 .ok_or_else(|| std::io::Error::other("listener TLS registration disappeared"))?;
             let mut quic = crate::transport::configure_quic(qconn::QuicEndpoint::from(
                 replacement.identity.clone(),
@@ -210,10 +200,9 @@ impl Endpoint {
                 quic.set_parameters(qbase::role::Role::Server, *id, value.clone())
                     .map_err(std::io::Error::other)?;
             }
-            quic.listen(registered.scopes, move |result| {
-                (registered.accept_cb)(result)
-            })
-            .map_err(std::io::Error::other)?;
+            network
+                .register(&replacement, quic, registered.scopes)
+                .map_err(std::io::Error::other)?;
         }
         Ok(replacement)
     }

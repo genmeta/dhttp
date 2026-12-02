@@ -1,12 +1,14 @@
-use dhttp::{AddressBook, Scope, resolve::EndpointAddr};
+use dhttp::{DhttpNetwork, resolve::EndpointAddr};
 
-/// Read the directory's initial subscription replay, without a dhttp address cache.
 pub fn loopback_endpoints() -> Vec<EndpointAddr> {
-    let mut events = AddressBook::global().subscribe_punch(Scope::Loopback);
-    let mut endpoints = Vec::new();
-    while let Ok(qprotocol::AddressEvent::Added { endpoint, .. }) = events.try_recv() {
-        endpoints.push(endpoint);
-    }
+    let mut endpoints: Vec<_> = DhttpNetwork::global()
+        .unwrap()
+        .active_bindings()
+        .unwrap()
+        .into_iter()
+        .filter(|binding| binding.address.ip().is_loopback())
+        .map(|binding| EndpointAddr::direct(binding.address))
+        .collect();
     endpoints.sort_unstable();
     endpoints
 }

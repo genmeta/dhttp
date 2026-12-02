@@ -36,7 +36,7 @@ pub(super) const REQUEST_WINDOW_BYTES: usize = 64 * 1024;
 pub struct Request<B = Empty> {
     pub(super) endpoint: Option<Endpoint>,
     pub(super) message: http::Request<B>,
-    pub(super) expected_remote_owner_hash: Option<dhttp_home::certificate::OwnerHash>,
+    pub(super) expected_remote_owner_hash: Option<crate::OwnerHash>,
 }
 
 impl<B: fmt::Debug> fmt::Debug for Request<B> {
@@ -81,10 +81,7 @@ impl<B> Request<B> {
 
     /// Require the actual connection peer to have this owner hash before opening a request stream.
     /// The check also applies to pooled and reverse-direction connections.
-    pub fn expect_remote_owner_hash(
-        mut self,
-        owner_hash: dhttp_home::certificate::OwnerHash,
-    ) -> Self {
+    pub fn expect_remote_owner_hash(mut self, owner_hash: crate::OwnerHash) -> Self {
         self.expected_remote_owner_hash = Some(owner_hash);
         self
     }
@@ -160,7 +157,7 @@ impl<B> Request<B> {
                 .as_ref()
                 .ok_or(crate::Error::RemoteIdentityChanged)?;
             let identifier =
-                dhttp_home::certificate::extract_dhttp_subject_key_identifier(peer.certificates())
+                dhttp_identity::identity::extract_dhttp_subject_key_identifier(peer.certificates())
                     .map_err(|_| crate::Error::RemoteIdentityChanged)?;
             if identifier.owner_hash() != expected {
                 return Err(crate::Error::RemoteIdentityChanged);

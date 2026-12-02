@@ -76,7 +76,7 @@ impl Exchange {
                     timeout: timeout_ms.map(|millis| Duration::from_millis(millis.into())),
                     expected_remote_owner_hash: owner_hash
                         .as_deref()
-                        .map(dhttp_home::certificate::OwnerHash::try_from)
+                        .map(dhttp::OwnerHash::try_from)
                         .transpose()
                         .map_err(invalid)?,
                 },
@@ -167,9 +167,9 @@ impl Authority {
         public_key: &[u8],
     ) -> Result<Self> {
         let identifier =
-            dhttp_home::certificate::extract_dhttp_subject_key_identifier(certificates)
+            dhttp_identity::identity::extract_dhttp_subject_key_identifier(certificates)
                 .map_err(|error| Error::new(ErrorCode::Identity, error.to_string()))?;
-        let ski = dhttp_home::certificate::extract_subject_key_identifier(certificates)
+        let ski = dhttp_identity::identity::extract_subject_key_identifier(certificates)
             .map_err(invalid)?
             .unwrap_or_default()
             .to_vec();
@@ -254,7 +254,7 @@ pub async fn init(peers: Vec<(String, String)>, roots: Option<Vec<u8>>) -> Resul
         .into_iter()
         .map(|(name, address)| {
             Ok((
-                dhttp_home::normalize_name(&name).ok_or_else(|| invalid("invalid peer name"))?,
+                dhttp::normalize_name(&name).ok_or_else(|| invalid("invalid peer name"))?,
                 dhttp::resolve::EndpointAddr::direct(address.parse().map_err(invalid)?),
             ))
         })
@@ -287,10 +287,24 @@ pub async fn init(peers: Vec<(String, String)>, roots: Option<Vec<u8>>) -> Resul
 }
 
 pub fn addresses() -> Vec<String> {
-    dhttp::AddressBook::global()
-        .inner_bindings()
+    let mut addresses: Vec<_> = dhttp::DhttpNetwork::global()
+        .and_then(dhttp::DhttpNetwork::active_bindings)
+        .unwrap_or_default()
         .into_iter()
-        .map(|(address, _)| address.to_string())
+        .map(|binding| binding.address)
+        .filter(|address| {
+            matches!(
+                dhttp::resolve::EndpointAddr::direct(*address).scope(),
+                Some(dhttp::Scope::Internal | dhttp::Scope::Loopback)
+            )
+        })
+        .collect();
+    // Prefer LAN addresses for other devices; loopback still serves an offline host.
+    addresses.sort_unstable_by_key(|address| (address.ip().is_loopback(), *address));
+    addresses.dedup();
+    addresses
+        .into_iter()
+        .map(|address| address.to_string())
         .collect()
 }
 
@@ -319,5 +333,6 @@ pub fn sign_authority(authority: &dhttp::LocalAuthority, data: &[u8]) -> Result<
 }
 
 pub fn verify(public_key: Vec<u8>, data: Vec<u8>, signature: Vec<u8>) -> Result<bool> {
-    dhttp_home::certificate::verify_signature(&public_key, &data, &signature).map_err(invalid)
+    dhttp_identity::identity::verify_signature(public_key.into(), &data, &signature)
+        .map_err(invalid)
 }

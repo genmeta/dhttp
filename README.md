@@ -47,9 +47,28 @@ DHttp is **Decentralized HTTP on QUIC and HTTP/3**. It extends HTTP: each endpoi
 
 ## Quick start
 
-### Rust SDK
+### Workspace scope
 
-Add the library and the dependencies used by these examples:
+This checkout contains the Rust HTTP/3 transport and its Node.js and Python SDK.
+Applications own access policy, persistence, logging, and credential provisioning.
+Code using the former `dhttp::access` or `dhttp::log` re-exports can depend directly
+on the separately published `dhttp-access` 0.5 and `dhttp-log` 0.2 crates.
+Programs managing identity directories can continue to use `dhttp-home` 0.6 separately.
+Prepare the OCSP staple before calling `Endpoint::load_from`. After renewal,
+`reload_from` picks up the verified replacement. For owner pinning use
+`dhttp::OwnerHash`, shared with `dhttp-identity`.
+
+### Building this checkout
+
+This development branch uses the adjacent `dquic` and `h3x` checkouts.
+It requires the qprotocol change providing `Dock::bind_interface` and
+`SocketBinding::close`. From this workspace, run the authenticated transport
+tests with `cargo test --locked -p dhttp --test quic_roundtrip -- --include-ignored`.
+These tests generate temporary identities and use real UDP sockets on this machine.
+
+### Published Rust SDK (0.7.1)
+
+The following consumer examples use the released dhttp and dyns packages:
 
 ```toml
 [dependencies]
@@ -61,7 +80,7 @@ axum = "0.8"
 ```
 
 Prepare the named identities before running the examples. `Endpoint::load`
-reads `ssl/fullchain.crt`, `ssl/privkey.pem`, and `ssl/ocsp.der` from the identity's
+reads `ssl/fullchain.crt`, `ssl/privkey.pem`, and `ssl/stapling.ocsp` from the identity's
 profile under `DHTTP_HOME` or the default user home. For example,
 `alice.smith~` uses the `alice.smith` profile and identifies
 `alice.smith.dhttp.net`. Named peers need valid OCSP staples; anonymous clients
@@ -204,7 +223,7 @@ validation. Android applications need `INTERNET` and `ACCESS_NETWORK_STATE`;
 embedders that do not initialize `ndk-context` must call
 `dhttp::set_android_context` before network initialization. Call
 `DhttpNetwork::global()?.resume().await` when a mobile app resumes to refresh
-its interface bindings and STUN maintenance.
+its interface bindings. Use `restart_after_wake().await` on confirmed OS wake to retire old connections and rebuild interface sockets.
 
 ```sh
 cargo test --locked --workspace --all-features -- --test-threads=1

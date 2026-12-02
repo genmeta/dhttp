@@ -1,4 +1,33 @@
 use crate::{Error, Result};
+use dhttp_identity::name::DhttpName;
+
+/// Expand a short identity name or a trailing tilde into its canonical DNS name.
+pub fn normalize_name(input: &str) -> Option<String> {
+    let name = input.trim().to_ascii_lowercase();
+    let name = if name.ends_with(DhttpName::SUFFIX) {
+        name
+    } else {
+        format!(
+            "{}{}",
+            name.strip_suffix('~').unwrap_or(&name),
+            DhttpName::SUFFIX
+        )
+    };
+    valid_name(&name).then_some(name)
+}
+
+fn valid_name(name: &str) -> bool {
+    name.len() <= 253
+        && name.contains('.')
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        })
+}
 
 /// Expand DHTTP authority shorthand before routing or delivering a request.
 pub fn expand_uri_with_base(base: Option<&str>, uri: http::Uri) -> Result<http::Uri> {
@@ -21,23 +50,23 @@ fn expand_authority_with_base(
         let base = base.ok_or_else(|| Error::InvalidRequest {
             message: "cannot expand bare dhttp shorthand without a base name".into(),
         })?;
-        dhttp_home::normalize_name(base).ok_or_else(|| Error::InvalidRequest {
+        normalize_name(base).ok_or_else(|| Error::InvalidRequest {
             message: "invalid local DHTTP name".into(),
         })?
     } else if host.contains('~') {
-        let expanded = host.replace('~', dhttp_home::DHTTP_SUFFIX);
+        let expanded = host.replace('~', DhttpName::SUFFIX);
         let canonical = expanded.to_ascii_lowercase();
-        if !dhttp_home::is_valid_dns_name(&canonical) {
+        if !valid_name(&canonical) {
             return Err(Error::InvalidRequest {
                 message: format!("invalid DHTTP shorthand host: {host}"),
             });
         }
         canonical
-    } else if host.len() >= dhttp_home::DHTTP_SUFFIX.len()
-        && host.as_bytes()[host.len() - dhttp_home::DHTTP_SUFFIX.len()..]
-            .eq_ignore_ascii_case(dhttp_home::DHTTP_SUFFIX.as_bytes())
+    } else if host.len() >= DhttpName::SUFFIX.len()
+        && host.as_bytes()[host.len() - DhttpName::SUFFIX.len()..]
+            .eq_ignore_ascii_case(DhttpName::SUFFIX.as_bytes())
     {
-        dhttp_home::normalize_name(host).ok_or_else(|| Error::InvalidRequest {
+        normalize_name(host).ok_or_else(|| Error::InvalidRequest {
             message: format!("invalid DHTTP authority host: {host}"),
         })?
     } else {
@@ -89,7 +118,7 @@ pub(crate) fn resolve_request_uri(
         });
     }
     let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
-    if host.ends_with(dhttp_home::DHTTP_SUFFIX) {
+    if host.ends_with(DhttpName::SUFFIX) {
         // DHTTP's :sequence stays in the URI. Its transport port comes from E records.
         return Ok((uri, host));
     }

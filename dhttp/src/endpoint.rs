@@ -1,11 +1,14 @@
 //! Named HTTP/3 endpoints and request handling.
-use crate::{Body, BoxError, Error, Result, network::DhttpNetwork};
+use crate::{Body, BoxError, Error, Result, network::DhttpNetwork, normalize_name};
 use bytes::Bytes;
+use dhttp_identity::name::DhttpName;
 use h3x::{ReadRequest, WndBuf, WriteResponse};
 use http_body_util::BodyExt;
 use qconn::Scopes;
 use qrecovery::send::CancelStream;
-use std::sync::Arc;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use std::{io, path::Path, sync::Arc};
+use tokio::{fs, io::AsyncReadExt};
 use tower::ServiceExt;
 use tower_service::Service;
 
@@ -92,89 +95,70 @@ impl Endpoint {
         Self { identity }
     }
 
-    /// Load the named identity's certificate chain, private key and OCSP staple.
-    /// Clones share the loaded QUIC endpoint; no network access is performed.
+    /// Load a provisioned identity from DHTTP_HOME, defaulting to ~/.dhttp.
     pub async fn load(name: impl AsRef<str>) -> Result<Self> {
-        let name = dhttp_home::normalize_name(name.as_ref()).ok_or_else(|| Error::InvalidName {
+        let name = normalize_name(name.as_ref()).ok_or_else(|| Error::InvalidName {
             name: name.as_ref().to_owned(),
         })?;
-        let home = dhttp_home::DhttpHome::load(dhttp_home::HomeScope::User).map_err(|error| {
-            Error::HomeUnavailable {
-                message: error.to_string(),
-            }
-        })?;
-        let profile = home
-            .identity_profile(&name)
-            .map_err(|_| Error::InvalidName { name })?;
-        Self::load_profile(profile).await
+        let home = std::env::var_os("DHTTP_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|home| home.join(".dhttp")))
+            .ok_or_else(|| Error::HomeUnavailable {
+                message: "cannot locate user home directory".into(),
+            })?;
+        let dir = home.join(
+            name.strip_suffix(DhttpName::SUFFIX)
+                .expect("normalized name has a suffix"),
+        );
+        Self::load_credentials(&name, &dir).await
     }
 
-    /// Load credentials from an explicit identity profile directory.
-    /// The directory name identifies the endpoint, using the same home layout
-    /// and key permission checks as [`Self::load`]. Does not change DHTTP_HOME.
-    pub async fn load_from(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        let profile =
-            dhttp_home::identity::IdentityProfile::try_from(path.as_ref()).map_err(|source| {
-                Error::Home {
-                    path: path.as_ref().to_owned(),
+    /// Load a certificate chain, private key and OCSP staple from an explicit identity directory.
+    pub async fn load_from(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(normalize_name)
+            .ok_or_else(|| Error::InvalidName {
+                name: path.display().to_string(),
+            })?;
+        Self::load_credentials(&name, path).await
+    }
+
+    async fn load_credentials(name: &str, path: &Path) -> Result<Self> {
+        let ssl = path.join("ssl");
+        let cert = ssl.join("fullchain.crt");
+        let pem = fs::read(&cert).await.map_err(|e| file_error(&cert, e))?;
+        let chain = CertificateDer::pem_slice_iter(&pem)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| file_error(&cert, e))?;
+        if chain.is_empty() {
+            return Err(file_error(
+                &cert,
+                io::Error::new(io::ErrorKind::InvalidData, "empty certificate chain"),
+            ));
+        }
+        let key = read_key(&ssl.join("privkey.pem")).await?;
+        let staple = ssl.join("stapling.ocsp");
+        let ocsp = fs::read(&staple)
+            .await
+            .map_err(|e| file_error(&staple, e))?;
+        if ocsp.is_empty() {
+            return Err(file_error(
+                &staple,
+                io::Error::new(io::ErrorKind::InvalidData, "empty OCSP staple"),
+            ));
+        }
+        let identity =
+            qbase::endpoint::Endpoint::new(name, chain, key, ocsp).map_err(|source| {
+                Error::Credentials {
                     source: Arc::new(source),
                 }
             })?;
-        // Wildcard profiles describe a credential range, not an endpoint name.
-        if dhttp_home::normalize_name(profile.name()).as_deref() != Some(profile.name()) {
-            return Err(Error::InvalidName {
-                name: profile.name().to_owned(),
-            });
-        }
-        Self::load_profile(profile).await
-    }
-
-    /// Refresh missing or expired OCSP before loading this identity directory.
-    /// Uses ordinary HTTP(S) and the configured DHTTP trust anchor; unlike
-    /// `load_from`, this explicit operation can perform network access.
-    #[cfg(feature = "online-identity")]
-    pub async fn load_from_with_ocsp(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        crate::trust::initialize()?;
-        let path = path.as_ref();
-        let profile = dhttp_home::identity::IdentityProfile::try_from(path).map_err(|source| {
-            Error::Home {
-                path: path.to_owned(),
-                source: Arc::new(source),
-            }
-        })?;
-        if dhttp_home::normalize_name(profile.name()).as_deref() != Some(profile.name()) {
-            return Err(Error::InvalidName {
-                name: profile.name().to_owned(),
-            });
-        }
-        let certificates = profile.load_certs().await.map_err(|source| Error::Home {
-            path: profile.cert_path(),
-            source: Arc::new(source),
-        })?;
-        dhttp_home::ocsp::load_or_refresh(&profile, &certificates, crate::trust::DHTTP_ROOT_CA_DER)
-            .await?;
-        Self::load_from(path).await
-    }
-
-    async fn load_profile(profile: dhttp_home::identity::IdentityProfile) -> Result<Self> {
-        let certificates = profile.load_certs().await.map_err(|source| Error::Home {
-            path: profile.cert_path(),
-            source: Arc::new(source),
-        })?;
-        let key = profile.load_key().await.map_err(|source| Error::Home {
-            path: profile.key_path(),
-            source: Arc::new(source),
-        })?;
-        let ocsp = profile.load_ocsp().await.map_err(|source| Error::Home {
-            path: profile.ocsp_path(),
-            source: Arc::new(source),
-        })?;
-        let identity = qbase::endpoint::Endpoint::new(profile.name(), certificates, key, ocsp)
-            .map_err(|source| Error::Credentials {
-                source: Arc::new(source),
-            })?;
         Ok(Self::new(identity))
     }
+
     /// The local identity's name.
     pub fn name(&self) -> &str {
         self.identity.name()
@@ -245,6 +229,38 @@ impl Endpoint {
             .boxed_clone();
         network.listen(self, scopes, service).await
     }
+}
+
+fn file_error(path: &Path, source: impl std::error::Error + Send + Sync + 'static) -> Error {
+    Error::Home {
+        path: path.to_owned(),
+        source: Arc::new(source),
+    }
+}
+
+async fn read_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
+    let mut file = fs::File::open(path)
+        .await
+        .map_err(|e| file_error(path, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = file.metadata().await.map_err(|e| file_error(path, e))?;
+        if metadata.permissions().mode() & 0o777 != 0o400 {
+            return Err(file_error(
+                path,
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "private key must have mode 0400",
+                ),
+            ));
+        }
+    }
+    let mut pem = Vec::new();
+    file.read_to_end(&mut pem)
+        .await
+        .map_err(|e| file_error(path, e))?;
+    PrivateKeyDer::from_pem_slice(&pem).map_err(|e| file_error(path, e))
 }
 
 pub(crate) async fn handle_request<W, R>(

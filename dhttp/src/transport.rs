@@ -233,7 +233,7 @@ mod tests {
             parameters,
             Box::new(DemandConcurrency),
             qconn::ArcReliableFrames::with_capacity(0),
-            None,
+            Default::default(),
         );
         let close = ArcTerminator::no_error();
         close.register(Arc::new(streams.clone()));
