@@ -7,33 +7,16 @@ use napi_derive::napi;
 use std::sync::Arc;
 
 type Result<T> = NResult<T>;
-fn err(error: Error) -> NError {
-    NError::from_reason(serde_json::json!({"dhttp":true,"code":error.code.as_str(),"message":error.message,"protocolCode":error.protocol_code}).to_string())
+impl From<Error> for NError {
+    fn from(error: Error) -> Self {
+        NError::from_reason(serde_json::json!({"dhttp":true,"code":error.code.as_str(),"message":error.message,"protocolCode":error.protocol_code}).to_string())
+    }
 }
 fn callback_error(error: NError) -> Error {
     Error::new(ErrorCode::Producer, error.reason)
 }
 
-#[napi(object)]
-pub struct Header {
-    pub name: String,
-    pub value: Buffer,
-}
-fn fields(headers: Vec<Header>) -> b::Fields {
-    headers
-        .into_iter()
-        .map(|h| (h.name, h.value.to_vec()))
-        .collect()
-}
-fn headers(fields: b::Fields) -> Vec<Header> {
-    fields
-        .into_iter()
-        .map(|(name, value)| Header {
-            name,
-            value: value.into(),
-        })
-        .collect()
-}
+type Fields = b::Fields<Buffer>;
 
 #[napi(object)]
 pub struct Authority {
@@ -56,18 +39,10 @@ impl From<b::Authority> for Authority {
 }
 
 #[napi]
-pub async fn init(peers: Vec<Vec<String>>, root_certificates: Option<Buffer>) -> Result<()> {
-    let peers = peers
-        .into_iter()
-        .map(|pair| match pair.as_slice() {
-            [name, address] => Ok((name.clone(), address.clone())),
-            _ => Err(b::invalid("peer must be [name, address]")),
-        })
-        .collect::<crate::Result<_>>()
-        .map_err(err)?;
+pub async fn init(peers: Vec<(String, String)>, root_certificates: Option<Buffer>) -> Result<()> {
     b::init(peers, root_certificates.map(|bytes| bytes.to_vec()))
         .await
-        .map_err(err)
+        .map_err(Into::into)
 }
 #[napi]
 pub fn addresses() -> Vec<String> {
@@ -75,61 +50,40 @@ pub fn addresses() -> Vec<String> {
 }
 
 #[napi]
-pub struct NativeClient {
-    inner: crate::Client,
-}
+pub struct NativeClient(crate::Client);
 #[napi]
 impl NativeClient {
     #[napi(factory)]
     pub fn anonymous() -> Self {
-        Self {
-            inner: crate::Client::anonymous(),
-        }
+        Self(crate::Client::anonymous())
     }
     #[napi(factory)]
     pub async fn load(name: String) -> Result<Self> {
-        crate::Client::load(name)
-            .await
-            .map(|inner| Self { inner })
-            .map_err(err)
+        Ok(Self(crate::Client::load(name).await?))
     }
     #[napi(factory)]
     pub async fn load_from(path: String) -> Result<Self> {
-        crate::Client::load_from(path)
-            .await
-            .map(|inner| Self { inner })
-            .map_err(err)
+        Ok(Self(crate::Client::load_from(path).await?))
     }
     #[napi]
     pub async fn name(&self) -> Option<String> {
-        self.inner.name().await
+        self.0.name().await
     }
     #[napi]
     pub async fn sign(&self, data: Buffer) -> Result<Buffer> {
-        b::sign(&self.inner, data.to_vec())
-            .await
-            .map(Into::into)
-            .map_err(err)
+        Ok(b::sign(&self.0, data.to_vec()).await?.into())
     }
     #[napi]
     pub async fn reload(&self) -> Result<()> {
-        self.inner.reload().await.map_err(err)
+        self.0.reload().await.map_err(Into::into)
     }
     #[napi]
     pub async fn close(&self) {
-        self.inner.close().await;
+        self.0.close().await;
     }
     #[napi]
     pub async fn local_authority(&self) -> Result<Option<Authority>> {
-        self.inner
-            .local_authority()
-            .await
-            .map_err(err)?
-            .as_ref()
-            .map(b::Authority::local)
-            .transpose()
-            .map(|a| a.map(Into::into))
-            .map_err(err)
+        Ok(b::local_authority(&self.0).await?.map(Into::into))
     }
     #[napi]
     #[allow(clippy::too_many_arguments)]
@@ -137,26 +91,18 @@ impl NativeClient {
         &self,
         method: String,
         url: String,
-        headers: Vec<Header>,
+        headers: Fields,
         has_body: bool,
         timeout_ms: Option<u32>,
         owner_hash: Option<String>,
-        trailers: Vec<Header>,
+        trailers: Fields,
     ) -> Result<NativeExchange> {
-        b::init(Vec::new(), None).await.map_err(err)?;
         b::Exchange::start(
-            &self.inner,
-            method,
-            url,
-            fields(headers),
-            has_body,
-            timeout_ms,
-            owner_hash,
-            fields(trailers),
+            &self.0, method, url, headers, has_body, timeout_ms, owner_hash, trailers,
         )
         .await
-        .map(|inner| NativeExchange { inner })
-        .map_err(err)
+        .map(NativeExchange)
+        .map_err(Into::into)
     }
     #[napi]
     pub async fn listen(
@@ -165,33 +111,21 @@ impl NativeClient {
         handler: &NativeHandler,
     ) -> Result<NativeListener> {
         let callback = handler.callback.clone();
-        b::init(Vec::new(), None).await.map_err(err)?;
-        let listener = self
-            .inner
-            .listen(b::scopes(scopes).map_err(err)?, move |request| {
-                let callback = callback.clone();
-                async move {
-                    let (incoming, response) = b::Incoming::new(request);
-                    let result = callback
-                        .call_async_catch(
-                            (NativeIncoming {
-                                inner: Arc::new(incoming),
-                            },)
-                                .into(),
-                        )
-                        .await
-                        .map_err(callback_error)?;
-                    if let Either::A(promise) = result {
-                        promise.await.map_err(callback_error)?;
-                    }
-                    response.await.map_err(|_| {
-                        Error::new(ErrorCode::Producer, "handler did not return a response")
-                    })
+        let listener = b::listen(&self.0, scopes, move |inner| {
+            let callback = callback.clone();
+            async move {
+                let result = callback
+                    .call_async_catch((NativeIncoming(inner),).into())
+                    .await
+                    .map_err(callback_error)?;
+                if let Either::A(promise) = result {
+                    promise.await.map_err(callback_error)?;
                 }
-            })
-            .await
-            .map_err(err)?;
-        Ok(NativeListener { inner: listener })
+                Ok(())
+            }
+        })
+        .await?;
+        Ok(NativeListener(listener))
     }
 }
 type Callback = ::napi::threadsafe_function::ThreadsafeFunction<
@@ -223,218 +157,140 @@ impl NativeHandler {
     }
 }
 #[napi]
-pub struct NativeExchange {
-    inner: b::Exchange,
-}
+pub struct NativeExchange(b::Exchange);
 #[napi]
 impl NativeExchange {
     #[napi]
     pub async fn response(&self) -> Result<NativeResponse> {
-        self.inner
-            .response()
-            .await
-            .map(|inner| NativeResponse { inner })
-            .map_err(err)
+        Ok(NativeResponse(self.0.response().await?))
     }
-    #[napi]
-    pub async fn write(&self, bytes: Buffer) -> Result<()> {
-        self.inner
-            .writer()
-            .map_err(err)?
-            .send(bytes)
-            .await
-            .map_err(err)
-    }
-    #[napi]
-    pub async fn finish(&self, trailers: Vec<Header>) -> Result<()> {
-        self.inner
-            .writer()
-            .map_err(err)?
-            .finish(b::headers(fields(trailers)).map_err(err)?)
-            .await
-            .map_err(err)
-    }
-    #[napi]
-    pub fn fail(&self, message: String) {
-        if let Some(upload) = &self.inner.upload {
-            upload.fail(Error::new(ErrorCode::Producer, message));
-        }
+    #[napi(getter)]
+    pub fn upload(&self) -> Result<NativeUpload> {
+        Ok(NativeUpload(self.0.writer()?))
     }
     #[napi]
     pub fn cancel(&self) {
-        self.inner.cancellation.cancel();
-    }
-    #[napi]
-    pub async fn closed(&self) {
-        if let Some(upload) = &self.inner.upload {
-            upload.closed().await;
-        }
+        self.0.cancellation.cancel();
     }
 }
 #[napi]
-pub struct NativeResponse {
-    inner: crate::ClientResponse,
-}
+pub struct NativeResponse(http::Response<Arc<crate::BodyReader>>);
 #[napi]
 impl NativeResponse {
     #[napi(getter)]
     pub fn status(&self) -> u16 {
-        self.inner.status().as_u16()
+        self.0.status().as_u16()
     }
     #[napi(getter)]
-    pub fn headers(&self) -> Vec<Header> {
-        headers(b::fields(self.inner.headers()))
+    pub fn headers(&self) -> Fields {
+        b::fields(self.0.headers())
     }
     #[napi]
     pub fn authority(&self) -> Result<Option<Authority>> {
-        self.inner
-            .extensions()
-            .get::<dhttp::RemoteAuthority>()
-            .map(b::Authority::remote)
-            .transpose()
-            .map(|a| a.map(Into::into))
-            .map_err(err)
+        Ok(b::response_authority(&self.0)?.map(Into::into))
     }
-    #[napi]
-    pub async fn read(&self) -> Result<Option<Buffer>> {
-        self.inner
-            .body()
-            .next()
-            .await
-            .map(|bytes| bytes.map(|bytes| bytes.to_vec().into()))
-            .map_err(err)
-    }
-    #[napi]
-    pub async fn trailers(&self) -> Result<Vec<Header>> {
-        self.inner
-            .body()
-            .trailers()
-            .await
-            .map(|map| headers(b::fields(&map)))
-            .map_err(err)
-    }
-    #[napi]
-    pub fn cancel(&self) {
-        self.inner.body().cancel();
+    #[napi(getter)]
+    pub fn body(&self) -> NativeBody {
+        NativeBody(self.0.body().clone())
     }
 }
 #[napi]
-pub struct NativeIncoming {
-    inner: Arc<b::Incoming>,
-}
+pub struct NativeIncoming(Arc<b::Incoming>);
 #[napi]
 impl NativeIncoming {
     #[napi]
     pub fn local_authority(&self) -> Result<Authority> {
-        b::Authority::local(self.inner.local_authority().map_err(err)?)
-            .map(Into::into)
-            .map_err(err)
+        Ok(b::Authority::local(self.0.local_authority()?)?.into())
     }
     #[napi]
     pub async fn sign(&self, data: Buffer) -> Result<Buffer> {
-        b::sign_authority(self.inner.local_authority().map_err(err)?, data.as_ref())
-            .map(Into::into)
-            .map_err(err)
+        Ok(b::sign_authority(self.0.local_authority()?, data.as_ref())?.into())
     }
     #[napi(getter)]
     pub fn method(&self) -> String {
-        self.inner.request.method().to_string()
+        self.0.request.method().to_string()
     }
     #[napi(getter)]
     pub fn url(&self) -> String {
-        self.inner.request.uri().to_string()
+        self.0.request.uri().to_string()
     }
     #[napi(getter)]
-    pub fn headers(&self) -> Vec<Header> {
-        headers(b::fields(self.inner.request.headers()))
+    pub fn headers(&self) -> Fields {
+        b::fields(self.0.request.headers())
     }
     #[napi]
     pub fn authority(&self) -> Result<Option<Authority>> {
-        self.inner
-            .request
-            .extensions()
-            .get::<dhttp::HandshakeSummary>()
-            .and_then(|h| h.remote.as_ref())
-            .map(b::Authority::remote)
-            .transpose()
-            .map(|a| a.map(Into::into))
-            .map_err(err)
+        Ok(self.0.remote_authority()?.map(Into::into))
+    }
+    #[napi(getter)]
+    pub fn body(&self) -> NativeBody {
+        NativeBody(self.0.request.body().clone())
     }
     #[napi]
-    pub async fn read(&self) -> Result<Option<Buffer>> {
-        self.inner
-            .request
-            .body()
-            .next()
-            .await
-            .map(|bytes| bytes.map(|bytes| bytes.to_vec().into()))
-            .map_err(err)
-    }
-    #[napi]
-    pub async fn trailers(&self) -> Result<Vec<Header>> {
-        self.inner
-            .request
-            .body()
-            .trailers()
-            .await
-            .map(|map| headers(b::fields(&map)))
-            .map_err(err)
-    }
-    #[napi]
-    pub fn cancel(&self) {
-        self.inner.request.body().cancel();
-    }
-    #[napi]
-    pub async fn closed(&self) {
-        self.inner.request.body().closed().await;
-    }
-    #[napi]
-    pub fn respond(&self, status: u16, headers: Vec<Header>) -> Result<NativeUpload> {
-        self.inner
-            .respond(status, fields(headers))
-            .map(|inner| NativeUpload { inner })
-            .map_err(err)
+    pub fn respond(&self, status: u16, headers: Fields) -> Result<NativeUpload> {
+        Ok(NativeUpload(Arc::new(self.0.respond(status, headers)?)))
     }
 }
 #[napi]
-pub struct NativeUpload {
-    inner: crate::UploadWriter,
+pub struct NativeBody(Arc<crate::BodyReader>);
+#[napi]
+impl NativeBody {
+    #[napi]
+    pub async fn read(&self) -> Result<Option<Buffer>> {
+        self.0
+            .next()
+            .await
+            .map(|bytes| bytes.map(|bytes| bytes.to_vec().into()))
+            .map_err(Into::into)
+    }
+    #[napi]
+    pub async fn trailers(&self) -> Result<Fields> {
+        Ok(b::fields(&self.0.trailers().await?))
+    }
+    #[napi]
+    pub fn cancel(&self) {
+        self.0.cancel();
+    }
+    #[napi]
+    pub async fn closed(&self) {
+        self.0.closed().await;
+    }
 }
+#[napi]
+pub struct NativeUpload(Arc<crate::UploadWriter>);
 #[napi]
 impl NativeUpload {
     #[napi]
     pub async fn write(&self, bytes: Buffer) -> Result<()> {
-        self.inner.send(bytes).await.map_err(err)
+        self.0.send(bytes).await.map_err(Into::into)
     }
     #[napi]
-    pub async fn finish(&self, trailers: Vec<Header>) -> Result<()> {
-        self.inner
-            .finish(b::headers(fields(trailers)).map_err(err)?)
+    pub async fn finish(&self, trailers: Fields) -> Result<()> {
+        self.0
+            .finish(b::headers(trailers)?)
             .await
-            .map_err(err)
+            .map_err(Into::into)
     }
     #[napi]
     pub fn fail(&self, message: String) {
-        self.inner.fail(Error::new(ErrorCode::Producer, message));
+        self.0.fail(Error::new(ErrorCode::Producer, message));
     }
     #[napi]
     pub async fn closed(&self) {
-        self.inner.closed().await;
+        self.0.closed().await;
     }
 }
 #[napi]
-pub struct NativeListener {
-    inner: crate::Listener,
-}
+pub struct NativeListener(crate::Listener);
 #[napi]
 impl NativeListener {
     #[napi]
     pub async fn close(&self) {
-        self.inner.close().await;
+        self.0.close().await;
     }
 }
 
 #[napi]
 pub fn verify_signature(public_key: Buffer, data: Buffer, signature: Buffer) -> Result<bool> {
-    b::verify(public_key.to_vec(), data.to_vec(), signature.to_vec()).map_err(err)
+    b::verify(public_key.to_vec(), data.to_vec(), signature.to_vec()).map_err(Into::into)
 }

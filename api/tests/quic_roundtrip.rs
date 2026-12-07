@@ -8,7 +8,7 @@ use futures::{FutureExt, StreamExt};
 use http::{HeaderMap, Method};
 use http_body::Frame;
 use http_body_util::{BodyExt, Full, StreamBody};
-use qprotocol::{Dock, UdpSocket};
+use qprotocol::Dock;
 use std::{fmt, fs, sync::Arc, time::Duration};
 
 #[path = "../../dhttp/tests/support/credentials.rs"]
@@ -19,6 +19,14 @@ struct Resolver(EndpointAddr);
 impl fmt::Display for Resolver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("SDK local test resolver")
+    }
+}
+impl dhttp::resolve::Publish for Resolver {
+    fn publish<'a>(
+        &'a self,
+        _: &mut dyn Iterator<Item = dhttp::resolve::EndpointAddr>,
+    ) -> dhttp::resolve::PublishFuture<'a> {
+        Box::pin(async { Ok(()) })
     }
 }
 impl Resolve for Resolver {
@@ -120,14 +128,11 @@ async fn acceptance() {
             ("bob", "bob.dhttp.net"),
         ],
     );
-    let original_home = std::env::var_os("DHTTP_HOME");
-    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap());
-    let address = EndpointAddr::direct(socket.local_addr().unwrap());
-    Dock::global().add(socket.clone()).unwrap().unwrap();
-    let _socket = scopeguard::guard(socket, |socket| {
-        Dock::global().remove(&socket);
-    });
-    dhttp::resolve::Resolver::add(Arc::new(Resolver(address)));
+    let socket = Dock::global()
+        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
+        .unwrap();
+    let address = EndpointAddr::direct(socket.socket().address());
+    dhttp::resolve::NameService::add(Arc::new(Resolver(address)));
     dhttp_api::init().await.unwrap();
     let ca = fs::read(root.join("ca.crt")).unwrap();
     qtls::RootCerts::set(
@@ -139,7 +144,6 @@ async fn acceptance() {
     let server = Client::load_from(root.join("server")).await.unwrap();
     let alice = Client::load_from(root.join("alice")).await.unwrap();
     let bob = Client::load_from(root.join("bob")).await.unwrap();
-    assert_eq!(std::env::var_os("DHTTP_HOME"), original_home);
     assert_eq!(alice.name().await.as_deref(), Some("alice.dhttp.net"));
     alice.reload().await.unwrap();
     let listener = server
@@ -160,15 +164,7 @@ async fn acceptance() {
         original.ocsp()
     );
     fs::write(&ocsp_path, ocsp).unwrap();
-    let core_alice = dhttp::Endpoint::load_from(root.join("alice"))
-        .await
-        .unwrap();
-    assert!(core_alice.reload_from(root.join("bob")).await.is_err());
-    assert!(
-        dhttp::Endpoint::load_from(root.join("*.alice"))
-            .await
-            .is_err()
-    );
+    assert!(Client::load_from(root.join("*.alice")).await.is_err());
     let anonymous = Client::anonymous();
     let response = anonymous
         .request(get("anonymous"), RequestOptions::default())
@@ -270,7 +266,7 @@ async fn acceptance() {
     // A pin is checked on an already pooled connection before sending anything.
     let options = RequestOptions {
         expected_remote_owner_hash: Some(
-            dhttp_home::certificate::OwnerHash::try_from("f".repeat(64).as_str()).unwrap(),
+            dhttp::OwnerHash::try_from("f".repeat(64).as_str()).unwrap(),
         ),
         ..Default::default()
     };

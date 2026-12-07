@@ -13,7 +13,7 @@ fn protocol_category_and_source_survive_erased_and_nested_io_boundaries() {
         Error::from(boxed_io),
         Error::from(nested),
     ] {
-        assert!(matches!(&error, Error::Http3 { source } if source.as_ref() == &h3));
+        assert!(matches!(&error, Error::Http3(source) if source.as_ref() == &h3));
         assert_eq!(
             error.source().unwrap().downcast_ref::<h3x::Error>(),
             Some(&h3)
@@ -26,8 +26,8 @@ fn core_categories_survive_box_and_io_boundaries() {
     let boxed: crate::BoxError = Box::new(Error::RemoteIdentityChanged);
     assert!(matches!(Error::from(boxed), Error::RemoteIdentityChanged));
     assert!(matches!(
-        Error::from(std::io::Error::other(Error::AlreadyListening)),
-        Error::AlreadyListening
+        Error::from(std::io::Error::other(Error::AlreadyListening("a".into()))),
+        Error::AlreadyListening(name) if name == "a"
     ));
 }
 
@@ -38,11 +38,11 @@ fn ordinary_io_and_unknown_body_errors_keep_their_original_causes() {
         "access denied",
     ));
     assert!(
-        matches!(&error, Error::Io { source } if source.kind() == std::io::ErrorKind::PermissionDenied)
+        matches!(&error, Error::Io(source) if source.kind() == std::io::ErrorKind::PermissionDenied)
     );
     assert_eq!(error.source().unwrap().to_string(), "access denied");
     let boxed: crate::BoxError = Box::new(std::fmt::Error);
-    let Error::Io { source } = Error::from(boxed) else {
+    let Error::Io(source) = Error::from(boxed) else {
         panic!("unknown body errors remain I/O errors");
     };
     assert!(

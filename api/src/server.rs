@@ -2,14 +2,10 @@ use crate::{
     BodyReader, Client, Error, ErrorCode, Result,
     lifecycle::{Operation, Scope},
 };
-use bytes::Bytes;
 use futures::{FutureExt, future::BoxFuture};
-use http_body::{Body, Frame};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, StreamBody};
 use std::{
-    convert::Infallible,
     future::Future,
-    pin::Pin,
     sync::Arc,
     task::{Context, Poll},
 };
@@ -69,64 +65,31 @@ impl tower_service::Service<http::Request<dhttp::Body>> for Service {
                             }
                             http::Response::builder()
                                 .status(500)
-                                .body(
-                                    Full::new(Bytes::new())
-                                        .map_err(|never: Infallible| match never {})
-                                        .boxed_unsync(),
-                                )
+                                .body(dhttp::Body::default())
                                 .unwrap()
                         }
                     })
                 })
                 .await?;
-            Ok(response.map(|body| OwnedBody::new(body, operation).boxed_unsync()))
+            Ok(response.map(|body| owned_body(body, operation)))
         })
     }
 }
 
 // Retain handler ownership through response EOF, not just until headers return.
-struct OwnedBody {
-    body: Option<dhttp::Body>,
-    operation: Option<Operation>,
-    cancelled: BoxFuture<'static, ()>,
-}
-impl OwnedBody {
-    fn new(body: dhttp::Body, operation: Operation) -> Self {
-        let cancelled = operation.state.cancel.clone().cancelled_owned().boxed();
-        Self {
-            body: Some(body),
-            operation: Some(operation),
-            cancelled,
-        }
-    }
-}
-impl Body for OwnedBody {
-    type Data = Bytes;
-    type Error = dhttp::BoxError;
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<std::result::Result<Frame<Bytes>, Self::Error>>> {
-        let this = self.get_mut();
-        let Some(body) = &mut this.body else {
-            return Poll::Ready(None);
+fn owned_body(body: dhttp::Body, operation: Operation) -> dhttp::Body {
+    let frames = futures::stream::unfold(Some((body, operation)), |active| async move {
+        let (mut body, operation) = active?;
+        let frame = tokio::select! {
+            biased;
+            _ = operation.state.cancel.cancelled() => Err(operation.state.error().into()),
+            frame = body.frame() => frame?,
         };
-        if this.cancelled.as_mut().poll(cx).is_ready() {
-            let error = this.operation.as_ref().unwrap().state.error();
-            this.body.take();
-            this.operation.take();
-            return Poll::Ready(Some(Err(Box::new(error))));
-        }
-        let result = Pin::new(body).poll_frame(cx);
-        if matches!(result, Poll::Ready(None) | Poll::Ready(Some(Err(_)))) {
-            this.body.take();
-            this.operation.take();
-        }
-        result
-    }
-    fn is_end_stream(&self) -> bool {
-        self.body.is_none()
-    }
+        // Release the operation before the caller observes an error or EOF.
+        let active = frame.is_ok().then_some((body, operation));
+        Some((frame, active))
+    });
+    StreamBody::new(frames).boxed_unsync()
 }
 
 #[derive(Clone)]
@@ -166,13 +129,13 @@ impl Client {
     {
         let _control = self.inner.control.lock().await;
         let operation = self.inner.scope.register()?;
-        let endpoint = self
-            .inner
-            .endpoint
-            .read()
-            .await
-            .clone()
-            .ok_or_else(|| Error::new(ErrorCode::Identity, "anonymous client cannot listen"))?;
+        let endpoint = self.inner.endpoint.read().await.clone();
+        if endpoint.name().is_none() {
+            return Err(Error::new(
+                ErrorCode::Identity,
+                "anonymous client cannot listen",
+            ));
+        }
         let state = operation.state.clone();
         let scope = Scope::new();
         let listening = state
@@ -186,7 +149,6 @@ impl Client {
                             scope: scope.clone(),
                         },
                     )
-                    .await
                     .map_err(Into::into)
             })
             .await?;
