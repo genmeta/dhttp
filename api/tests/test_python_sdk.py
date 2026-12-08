@@ -87,4 +87,44 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.assertFalse([task for task in asyncio.all_tasks() if task is not asyncio.current_task() and not task.done()])
 
+    @unittest.skipUnless(os.getenv('DHTTP_TEST_PROFILE_ROOT'), 'requires temporary profiles and UDP')
+    async def test_three_connections_from_same_identity_can_serve_at_once(self):
+        root = Path(os.environ['DHTTP_TEST_PROFILE_ROOT'])
+        await dhttpy.init(root_certificates=(root / 'ca.crt').read_bytes())
+        server = await dhttpy.Endpoint.load_from(root / 'server')
+        arrived = 0
+        all_connected = asyncio.Event()
+
+        async def handler(request):
+            nonlocal arrived
+            self.assertEqual(request.remote_authority.name, 'alice.dhttp.net')
+            arrived += 1
+            if arrived == 3:
+                all_connected.set()
+            await all_connected.wait()
+            return dhttpy.Response.text('ok')
+
+        # Each process owns a separate QUIC connection but all three have the
+        # same server-side pool key. Keep the requests open until all arrive.
+        children = []
+        async with server, await server.listen(['loopback', 'internal'], handler):
+            address = next(a for a in dhttpy.addresses() if not a.startswith('['))
+            try:
+                for _ in range(3):
+                    children.append(await asyncio.create_subprocess_exec(
+                        sys.executable, str(Path(__file__).with_name('python_peer.py')),
+                        str(root), address, stdout=asyncio.subprocess.PIPE,
+                    ))
+                results = await asyncio.wait_for(
+                    asyncio.gather(*(child.communicate() for child in children)), 15)
+                self.assertEqual(arrived, 3)
+                for child, (stdout, _) in zip(children, results):
+                    self.assertEqual(child.returncode, 0)
+                    self.assertEqual(stdout.strip(), b'ok')
+            finally:
+                for child in children:
+                    if child.returncode is None:
+                        child.kill()
+                await asyncio.gather(*(child.wait() for child in children))
+
 if __name__ == '__main__': unittest.main()

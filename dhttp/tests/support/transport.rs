@@ -26,6 +26,7 @@ pub struct Connection {
     role: Role,
     next_bi: AtomicU64,
     next_uni: AtomicU64,
+    close_code: AtomicU64,
     outgoing_bi: mpsc::UnboundedSender<BiStream>,
     incoming_bi: Mutex<mpsc::UnboundedReceiver<BiStream>>,
     outgoing_uni: mpsc::UnboundedSender<UniStream>,
@@ -183,8 +184,16 @@ impl Transport for Connection {
         })
     }
 
-    fn close(&self, _: String, _: u64) -> Result<()> {
+    fn close(&self, _: String, code: u64) -> Result<()> {
+        self.close_code.store(code, Ordering::Relaxed);
         Ok(())
+    }
+}
+
+impl Connection {
+    #[allow(dead_code)]
+    pub fn close_code(&self) -> u64 {
+        self.close_code.load(Ordering::Relaxed)
     }
 }
 
@@ -199,6 +208,7 @@ pub fn connection_pair() -> (H3Connection<Connection>, H3Connection<Connection>)
         role: Role::Client,
         next_bi: AtomicU64::new(0),
         next_uni: AtomicU64::new(2),
+        close_code: AtomicU64::new(0),
         outgoing_bi: client_bi,
         incoming_bi: Mutex::new(client_bi_reply),
         outgoing_uni: client_uni,
@@ -208,6 +218,7 @@ pub fn connection_pair() -> (H3Connection<Connection>, H3Connection<Connection>)
         role: Role::Server,
         next_bi: AtomicU64::new(1),
         next_uni: AtomicU64::new(3),
+        close_code: AtomicU64::new(0),
         outgoing_bi: server_bi_reply,
         incoming_bi: Mutex::new(server_bi),
         outgoing_uni: server_uni_reply,
