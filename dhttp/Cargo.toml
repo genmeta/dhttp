@@ -13,50 +13,63 @@ categories.workspace = true
 path = "src/dhttp.rs"
 
 [features]
-default = []
-online-identity = ["dhttp-home/ocsp"]
-access = ["dep:dhttp-access"]
-log = ["dep:dhttp-log"]
-access-cli = ["access", "dhttp-access/cli"]
-access-http = ["access", "dhttp-access/http"]
-access-orm = ["access", "dhttp-access/orm"]
-access-migration = ["access-orm", "dhttp-access/migration"]
-access-peg-trace = ["access", "dhttp-access/peg-trace"]
+home = [
+    "dep:der",
+    "dep:dirs",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:scopeguard",
+    "dep:sha1",
+    "dep:tempfile",
+    "dep:tokio-rustls",
+    "dep:webpki-roots",
+    "dep:x509-cert",
+    "dep:x509-ocsp",
+    "dep:x509-parser",
+    "tokio/fs",
+]
 
 [dependencies]
-rustls = { workspace = true, features = ["ring", "std"] }
 bytes.workspace = true
+derive_more = { version = "2", features = ["display", "from"] }
+dhttp-identity.workspace = true
+der = { version = "0.7", optional = true }
+dirs = { workspace = true, optional = true }
 futures.workspace = true
-dhttp-home = { workspace = true, features = ["ssl"] }
+h3x.workspace = true
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
-h3x.workspace = true
-qbase = { workspace = true }
-qconn = { workspace = true }
-qtransport = { workspace = true }
-qprotocol = { workspace = true }
-qresolve.workspace = true
-qudp.workspace = true
-qrecovery = { workspace = true }
+hyper = { version = "1", features = ["client", "http1"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 netwatcher.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "sync", "rt", "time"] }
+qbase.workspace = true
+qconn.workspace = true
+qdns.workspace = true
+qprotocol.workspace = true
+qrecovery.workspace = true
+qtls.workspace = true
+qtransport.workspace = true
+scopeguard = { version = "1", optional = true }
+sha1 = { version = "0.10", optional = true }
+tempfile = { version = "3", optional = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "rt", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+tower = { version = "0.5", features = ["util"] }
 tower-service.workspace = true
 tracing.workspace = true
-tower = { version = "0.5", features = ["util"] }
-scopeguard = "1"
-qtls = { workspace = true }
-dhttp-access = { workspace = true, optional = true }
-dhttp-log = { workspace = true, optional = true }
+webpki-roots = { version = "1", optional = true }
+x509-cert = { version = "0.2", optional = true }
+x509-ocsp = { version = "0.2", optional = true }
+x509-parser = { version = "0.18", optional = true }
 
-[build-dependencies]
-rustls-pemfile = "2"
-x509-parser.workspace = true
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+libc = "0.2.189"
+socket2 = "0.6"
 
 [dev-dependencies]
 async-stream = "0.3"
-rcgen = "0.14"
 rustls-pemfile = "2"
+scopeguard = "1"
+tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
-url = "2"
-x509-parser.workspace = true

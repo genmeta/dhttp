@@ -14,11 +14,6 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 const CHUNK_BYTES: usize = 16 * 1024;
 const QUEUED_CHUNKS: usize = 4;
 
-enum UploadFrame {
-    Data(Bytes),
-    Finish(HeaderMap),
-}
-
 /// Finite upload bridge: at most four 16 KiB chunks await native consumption.
 /// Dropping the writer without finish is an error, not successful EOF.
 pub fn upload_channel() -> (UploadWriter, UploadBody) {
@@ -31,36 +26,24 @@ pub fn upload_channel() -> (UploadWriter, UploadBody) {
             state: state.clone(),
         },
         UploadBody {
-            receiver,
+            receiver: Some(receiver),
             state,
             cancelled,
-            ended: false,
         },
     )
 }
 
 pub struct UploadWriter {
-    sender: Mutex<Option<mpsc::Sender<UploadFrame>>>,
+    sender: Mutex<Option<mpsc::Sender<Frame<Bytes>>>>,
     state: Arc<OperationState>,
-}
-
-struct CancelWriteOnDrop(Option<Arc<OperationState>>);
-impl Drop for CancelWriteOnDrop {
-    fn drop(&mut self) {
-        if let Some(state) = self.0.take() {
-            state.fail(Error::cancelled());
-        }
-    }
 }
 
 impl UploadWriter {
     /// Splits large producer chunks before enqueueing, preserving backpressure.
     /// Cancellation while writing fails the entire upload rather than losing bytes.
     pub async fn send(&self, bytes: impl AsRef<[u8]>) -> Result<()> {
-        let mut guard = CancelWriteOnDrop(Some(self.state.clone()));
-        let result = self
-            .state
-            .run(async {
+        self.state
+            .run_io(async {
                 let lock = self.sender.lock().await;
                 let sender = lock
                     .as_ref()
@@ -70,35 +53,29 @@ impl UploadWriter {
                         .reserve()
                         .await
                         .map_err(|_| Error::new(ErrorCode::Closed, "upload consumer closed"))?;
-                    permit.send(UploadFrame::Data(Bytes::copy_from_slice(chunk)));
+                    permit.send(Frame::data(Bytes::copy_from_slice(chunk)));
                 }
                 Ok(())
             })
-            .await;
-        guard.0 = None;
-        result
+            .await
     }
 
     /// Freeze trailers and publish EOF after all previously enqueued bytes.
     pub async fn finish(&self, trailers: HeaderMap) -> Result<()> {
-        let mut guard = CancelWriteOnDrop(Some(self.state.clone()));
-        let result = self
-            .state
-            .run(async {
+        self.state
+            .run_io(async {
                 let mut lock = self.sender.lock().await;
                 let sender = lock
                     .as_ref()
                     .ok_or_else(|| Error::new(ErrorCode::Closed, "upload finished"))?;
                 sender
-                    .send(UploadFrame::Finish(trailers))
+                    .send(Frame::trailers(trailers))
                     .await
                     .map_err(|_| Error::new(ErrorCode::Closed, "upload consumer closed"))?;
                 *lock = None;
                 Ok(())
             })
-            .await;
-        guard.0 = None;
-        result
+            .await
     }
 
     pub fn fail(&self, error: Error) {
@@ -115,10 +92,9 @@ impl UploadWriter {
 }
 
 pub struct UploadBody {
-    receiver: mpsc::Receiver<UploadFrame>,
+    receiver: Option<mpsc::Receiver<Frame<Bytes>>>,
     state: Arc<OperationState>,
     cancelled: BoxFuture<'static, ()>,
-    ended: bool,
 }
 
 impl Body for UploadBody {
@@ -129,39 +105,29 @@ impl Body for UploadBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>>>> {
         let this = self.get_mut();
-        if this.ended {
+        let Some(receiver) = &mut this.receiver else {
             return Poll::Ready(None);
-        }
-        if this.cancelled.as_mut().poll(cx).is_ready() {
-            this.ended = true;
-            this.receiver.close();
-            return Poll::Ready(Some(Err(this.state.error())));
-        }
-        match this.receiver.poll_recv(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Some(UploadFrame::Data(bytes))) => {
-                Poll::Ready(Some(Ok(Frame::data(bytes))))
-            }
-            Poll::Ready(Some(UploadFrame::Finish(trailers))) => {
-                this.ended = true;
-                this.receiver.close();
-                if trailers.is_empty() {
-                    Poll::Ready(None)
-                } else {
-                    Poll::Ready(Some(Ok(Frame::trailers(trailers))))
-                }
-            }
-            Poll::Ready(None) => {
-                this.ended = true;
-                Poll::Ready(Some(Err(Error::new(
+        };
+        let last = if this.cancelled.as_mut().poll(cx).is_ready() {
+            Some(Err(this.state.error()))
+        } else {
+            match std::task::ready!(receiver.poll_recv(cx)) {
+                Some(frame) if frame.is_data() => return Poll::Ready(Some(Ok(frame))),
+                Some(frame) => frame
+                    .trailers_ref()
+                    .is_some_and(|t| !t.is_empty())
+                    .then_some(Ok(frame)),
+                None => Some(Err(Error::new(
                     ErrorCode::Producer,
                     "upload writer dropped before finish",
-                ))))
+                ))),
             }
-        }
+        };
+        this.receiver.take();
+        Poll::Ready(last)
     }
     fn is_end_stream(&self) -> bool {
-        self.ended
+        self.receiver.is_none()
     }
 }
 
@@ -260,19 +226,15 @@ impl BodyReader {
             return result.map(|_| None);
         }
         let (reply, response) = oneshot::channel();
-        let mut guard = CancelWriteOnDrop(Some(self.state.clone()));
-        let result = self
-            .state
-            .run(async {
+        self.state
+            .run_io(async {
                 self.commands
                     .send(reply)
                     .await
                     .map_err(|_| self.state.error())?;
                 response.await.map_err(|_| self.state.error())?
             })
-            .await;
-        guard.0 = None;
-        result
+            .await
     }
 
     /// Available after successful EOF. Does not implicitly consume body DATA.

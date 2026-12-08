@@ -1,24 +1,45 @@
 #[path = "support/network.rs"]
 mod network;
 
-use dhttp::{AddressBook, DhttpNetwork, Error, resolve::*};
-use futures::{FutureExt, StreamExt};
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
+use dhttp::{AddressBook, Endpoint, Error, Scope, Scopes, resolve::*};
+use futures::{FutureExt, StreamExt};
+
 #[derive(Debug)]
-struct TestResolver(Arc<AtomicUsize>);
+struct TestResolver {
+    calls: AtomicUsize,
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
 impl std::fmt::Display for TestResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("test resolver")
     }
 }
+impl dhttp::resolve::Publish for TestResolver {
+    fn publish<'a>(
+        &'a self,
+        _: &mut dyn Iterator<Item = dhttp::resolve::EndpointAddr>,
+    ) -> dhttp::resolve::PublishFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
+}
 impl Resolve for TestResolver {
-    fn lookup<'a>(&'a self, _: &'a str, _: &'a str, _: Option<Family>) -> ResolveFuture<'a> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        async {
+    fn lookup<'a>(&'a self, name: &'a str, _: &'a str, _: Option<Family>) -> ResolveFuture<'a> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if name == "sleep.dhttp.net" {
+                self.started.notify_one();
+                self.release.notified().await;
+                return Ok(futures::stream::empty().boxed());
+            }
             Ok(futures::stream::iter([(
                 Source::System,
                 EndpointAddr::direct("127.0.0.1:4433".parse().unwrap()),
@@ -30,152 +51,173 @@ impl Resolve for TestResolver {
 }
 
 #[tokio::test]
-async fn network_initializes_once() {
+async fn network_initializes_once_and_rebinds_on_socket_close() {
     assert!(matches!(
-        DhttpNetwork::global(),
+        dhttp::active_bindings(),
         Err(Error::NetworkNotInitialized)
     ));
-    let calls = Arc::new(AtomicUsize::new(0));
-    Resolver::add(Arc::new(TestResolver(calls.clone())));
-    let temporary = qprotocol::EphemeralSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let temporary_bound = temporary.udp_socket().local_addr().unwrap();
-    assert!(
-        AddressBook::global()
-            .mdns_endpoints(temporary_bound)
-            .is_empty()
+    assert!(matches!(
+        dhttp::watch_bindings(),
+        Err(Error::NetworkNotInitialized)
+    ));
+    assert!(matches!(
+        dhttp::watch_addresses(Scopes::ALL),
+        Err(Error::NetworkNotInitialized)
+    ));
+    let resolver = Arc::new(TestResolver {
+        calls: AtomicUsize::new(0),
+        started: Default::default(),
+        release: Default::default(),
+    });
+    NameService::add(resolver.clone());
+    let dock = qprotocol::Dock::global();
+    let temporary = dock
+        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
+        .unwrap();
+    let temporary_bound = temporary.socket().address();
+
+    let (first, second) = tokio::join!(dhttp::init(), dhttp::init());
+    first.unwrap();
+    second.unwrap();
+
+    let mut bindings = dhttp::watch_bindings().unwrap();
+    assert_eq!(
+        bindings.borrow().as_ref(),
+        dhttp::active_bindings().unwrap()
     );
-    let (first, second) = tokio::join!(DhttpNetwork::init(), DhttpNetwork::init());
-    let network = first.unwrap();
-    assert!(std::ptr::eq(network, second.unwrap()));
-    assert!(
-        !qprotocol::Dock::global().is_empty(),
-        "clients need sockets even without a listener"
-    );
+    let mut addresses = dhttp::watch_addresses(Scope::Loopback.into()).unwrap();
+    let same_scope = dhttp::watch_addresses(Scope::Loopback.into()).unwrap();
+    let all_scopes = dhttp::watch_addresses(Scopes::ALL).unwrap();
+    assert!(addresses.same_channel(&same_scope));
+    assert!(!addresses.same_channel(&all_scopes));
+
     let endpoints = network::loopback_endpoints();
     assert!(!endpoints.is_empty());
-    for endpoint in endpoints {
-        assert!(endpoint.addr().ip().is_loopback());
-        assert!(
-            qprotocol::QuicProtocol::global()
-                .find_socket(endpoint)
-                .is_some()
-        );
-        assert!(
-            qprotocol::AddressBook::global()
-                .mdns_endpoints(endpoint.addr())
-                .contains(&endpoint)
+    tokio::time::timeout(Duration::from_secs(3), addresses.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(addresses.borrow_and_update().as_ref(), endpoints);
+    for endpoint in &endpoints {
+        let socket = dock.topology().quic().find_socket(*endpoint).unwrap();
+        assert_ne!(socket.ifindex(), 0);
+        assert_eq!(
+            AddressBook::global().mdns_query(endpoint.addr().ip()),
+            Some(endpoint.addr())
         );
     }
-    let records = Resolver::get()
+    assert_ne!(
+        AddressBook::global().mdns_query(temporary_bound.ip()),
+        Some(temporary_bound)
+    );
+    let records = NameService::get()
         .lookup("injected.test", "", None)
         .await
         .unwrap()
         .collect::<Vec<_>>()
         .await;
     assert_eq!(records.len(), 1);
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        1,
-        "startup must preserve the globally registered resolver"
-    );
-    let peer = EndpointAddr::direct("127.0.0.1:4433".parse().unwrap());
-    let pathways = AddressBook::global().pathways_to(peer, &Source::System);
+    assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+
+    let (a, b) = tokio::join!(dhttp::refresh(), dhttp::refresh());
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(endpoints, network::loopback_endpoints());
+    let old: Vec<_> = endpoints
+        .iter()
+        .map(|ep| dock.find_socket(ep.addr()).unwrap())
+        .collect();
+
+    // Refresh must preserve in-flight lookups and healthy sockets.
+    let request = || {
+        std::future::IntoFuture::into_future(
+            Endpoint::anonymous().get("https://sleep~/".parse().unwrap()),
+        )
+    };
+    let first = tokio::spawn(request());
+    let limit = Duration::from_secs(3);
+    tokio::time::timeout(limit, resolver.started.notified())
+        .await
+        .unwrap();
+    let mut waiter = Box::pin(request());
+    assert!(futures::poll!(&mut waiter).is_pending());
+    dhttp::refresh().await.unwrap();
+    assert!(!first.is_finished());
+    assert!(futures::poll!(&mut waiter).is_pending());
+    drop(waiter);
+    assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
+    resolver.release.notify_one();
     assert!(
-        !pathways.is_empty(),
-        "startup must publish usable client paths"
+        tokio::time::timeout(limit, first)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
     );
-    for pathway in pathways {
-        let socket = qprotocol::QuicProtocol::global()
-            .find_socket(pathway.local())
-            .unwrap();
-        let nic = socket.bound_device().unwrap();
+
+    for socket in old {
         assert!(
-            AddressBook::global()
-                .pathways_to(
-                    peer,
-                    &Source::Mdns {
-                        nic: Arc::from(nic.name()),
-                        family: Family::V4,
-                    }
-                )
-                .contains(&pathway),
-            "AddressBook must retain the native socket's interface metadata"
+            dock.find_socket(socket.address())
+                .is_some_and(|live| Arc::ptr_eq(&socket, &live))
         );
     }
-    assert!(std::ptr::eq(network, DhttpNetwork::global().unwrap()));
-    let before = network::loopback_endpoints();
-    let bindings = qprotocol::Dock::global().len();
-    assert!(std::ptr::eq(network, DhttpNetwork::init().await.unwrap()));
-    assert_eq!(network::loopback_endpoints(), before);
-    assert_eq!(qprotocol::Dock::global().len(), bindings);
+    assert!(dock.find_socket(temporary_bound).is_some());
 
-    // Dock can lose a receiver without any interface update. The periodic check
-    // must withdraw its stale publication and repair the still-current interface.
-    let old = before
+    // Retiring an active binding triggers immediate event-driven rebind via Dock::on_socket_closed.
+    let active = bindings.borrow_and_update().clone();
+    let binding = active
         .iter()
-        .find(|endpoint| endpoint.addr().is_ipv4())
+        .find(|b| b.address.ip().is_loopback())
         .unwrap();
-    let old_bound = old.addr();
-    let socket = qprotocol::Dock::global().find_socket(old_bound).unwrap();
-    assert!(qprotocol::Dock::global().remove(&socket));
-    assert!(
-        AddressBook::global()
-            .mdns_endpoints(old_bound)
-            .contains(old)
+    let retired = dock.find_socket(binding.address).unwrap();
+    dock.recycle(
+        retired.address(),
+        std::io::Error::other("test retires active binding"),
     );
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while !AddressBook::global().mdns_endpoints(old_bound).is_empty() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    tokio::time::timeout(limit, async {
+        loop {
+            bindings.changed().await.unwrap();
+            if bindings.borrow_and_update().iter().any(|current| {
+                current.device == binding.device
+                    && current.address.ip() == binding.address.ip()
+                    && dock.find_socket(current.address).is_some_and(|socket| {
+                        socket.ifindex() == retired.ifindex() && !Arc::ptr_eq(&socket, &retired)
+                    })
+            }) {
+                break;
+            }
         }
     })
     .await
-    .expect("watch must withdraw a dead binding without an interface event");
-    let after = network::loopback_endpoints();
-    assert!(
-        after
-            .iter()
-            .any(|endpoint| endpoint.addr().ip() == old_bound.ip() && endpoint.addr() != old_bound)
-    );
-    for retained in before.iter().filter(|endpoint| *endpoint != old) {
-        assert!(after.contains(retained), "live bindings keep their ports");
-    }
+    .expect("on_socket_closed should trigger immediate rebind");
 
-    // Explicit wake recovery repairs a dead receiver before acknowledging callers,
-    // preserving unaffected ports and the singleton across repeated/concurrent calls.
-    let old = after
-        .iter()
-        .find(|endpoint| endpoint.addr().is_ipv4())
-        .unwrap();
-    let old_bound = old.addr();
-    let socket = qprotocol::Dock::global().find_socket(old_bound).unwrap();
-    assert!(qprotocol::Dock::global().remove(&socket));
-    let (first_resume, second_resume) = tokio::join!(network.resume(), network.resume());
-    first_resume.unwrap();
-    second_resume.unwrap();
-    assert!(AddressBook::global().mdns_endpoints(old_bound).is_empty());
-    let resumed = network::loopback_endpoints();
+    let managed = dhttp::active_bindings().unwrap();
+    dhttp::shutdown().await.unwrap();
+    dhttp::shutdown().await.unwrap();
+    assert!(bindings.has_changed().unwrap());
+    assert!(bindings.borrow_and_update().is_empty());
+    assert!(addresses.has_changed().is_err());
+    assert!(all_scopes.has_changed().is_err());
+    assert!(matches!(
+        dhttp::watch_bindings(),
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotConnected
+    ));
+    assert!(matches!(
+        dhttp::watch_addresses(Scopes::ALL),
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotConnected
+    ));
+    assert!(matches!(
+        dhttp::active_bindings(),
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotConnected
+    ));
+    assert!(matches!(
+        dhttp::init().await,
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotConnected
+    ));
     assert!(
-        resumed
+        managed
             .iter()
-            .any(|endpoint| endpoint.addr().ip() == old_bound.ip())
+            .all(|binding| dock.find_socket(binding.address).is_none())
     );
-    for retained in after.iter().filter(|endpoint| *endpoint != old) {
-        assert!(
-            resumed.contains(retained),
-            "resume must retain live sockets and ports"
-        );
-    }
-    network.resume().await.unwrap();
-    assert_eq!(network::loopback_endpoints(), resumed);
-    assert!(std::ptr::eq(network, DhttpNetwork::global().unwrap()));
-    assert!(
-        qprotocol::Dock::global()
-            .find_socket(temporary_bound)
-            .is_some()
-    );
-    assert!(
-        AddressBook::global()
-            .mdns_endpoints(temporary_bound)
-            .is_empty()
-    );
+    assert!(dock.find_socket(temporary_bound).is_some());
 }

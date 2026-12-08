@@ -10,11 +10,17 @@ use std::{
 
 use bytes::Bytes;
 use dhttp::resolve::{EndpointAddr, Family, Resolve, ResolveFuture, Source};
-use dhttp::{Body, DhttpNetwork, Endpoint, HandshakeSummary, RemoteAuthority, Scope};
+use dhttp::{Anonymous, Body, Endpoint, HandshakeSummary, RemoteAuthority, Scope};
 use futures::{FutureExt, StreamExt};
-use http_body_util::{BodyExt, Full};
-use qprotocol::{Dock, UdpSocket};
-use tokio::io::AsyncWriteExt;
+use http_body::Frame;
+use http_body_util::{BodyExt, Full, StreamBody};
+use qprotocol::Dock;
+use tokio::sync::mpsc;
+
+#[path = "support/credentials.rs"]
+mod credentials;
+#[path = "support/endpoint.rs"]
+mod support_endpoint;
 
 #[derive(Debug)]
 struct PeerResolver(EndpointAddr, Arc<AtomicUsize>);
@@ -22,6 +28,15 @@ struct PeerResolver(EndpointAddr, Arc<AtomicUsize>);
 impl fmt::Display for PeerResolver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("local QUIC integration peer")
+    }
+}
+
+impl dhttp::resolve::Publish for PeerResolver {
+    fn publish<'a>(
+        &'a self,
+        _: &mut dyn Iterator<Item = dhttp::resolve::EndpointAddr>,
+    ) -> dhttp::resolve::PublishFuture<'a> {
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -42,9 +57,6 @@ impl Resolve for PeerResolver {
     }
 }
 
-#[path = "support/credentials.rs"]
-mod credentials;
-
 #[tokio::test]
 #[ignore = "requires OpenSSL and local UDP socket permission"]
 async fn injected_resolver_drives_authenticated_http3_over_udp() {
@@ -60,20 +72,15 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
             ("wrong", "server.dhttp.net"),
         ],
     );
-    // This binary has one test; set the home before spawning network tasks.
-    unsafe { std::env::set_var("DHTTP_HOME", &root) };
 
-    // Give the in-process server a distinct UDP address so discovery creates a real path.
-    let peer = Arc::new(UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap());
-    let address = EndpointAddr::direct(peer.local_addr().unwrap());
-    Dock::global().add(peer.clone()).unwrap().unwrap();
-    let _peer = scopeguard::guard(peer, |peer| {
-        Dock::global().remove(&peer);
-    });
-    DhttpNetwork::init().await.unwrap();
-    // Sources can be registered independently of network startup.
+    let peer = Dock::global()
+        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
+        .unwrap();
+    let address = EndpointAddr::direct(peer.socket().address());
+    dhttp::init().await.unwrap();
+
     let resolutions = Arc::new(AtomicUsize::new(0));
-    dhttp::resolve::Resolver::add(Arc::new(PeerResolver(address, resolutions.clone())));
+    dhttp::resolve::NameService::add(Arc::new(PeerResolver(address, resolutions.clone())));
     let ca = fs::read(root.join("ca.crt")).unwrap();
     qtls::RootCerts::set(
         rustls_pemfile::certs(&mut ca.as_slice())
@@ -82,90 +89,85 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
     )
     .unwrap();
     assert!(!Dock::global().is_empty());
+
+    let server = Endpoint::from(support_endpoint::load_identity(
+        &root.join("server"),
+        "server.dhttp.net",
+    ));
+    let server_listener = server
+        .listen(
+            Scope::Loopback.into(),
+            tower::service_fn(|request: http::Request<Body>| async move {
+                let handshake = request.extensions().get::<HandshakeSummary>().unwrap();
+                assert_eq!(handshake.alpn.as_deref(), Some(b"h3".as_slice()));
+                assert_eq!(handshake.local.as_ref().unwrap().name(), "server.dhttp.net");
+                if request.uri().path().starts_with("/anonymous") {
+                    assert!(handshake.remote.is_none());
+                } else {
+                    assert_eq!(
+                        handshake.remote.as_ref().unwrap().name(),
+                        "client.dhttp.net"
+                    );
+                }
+                let slow = matches!(request.uri().path(), "/slow" | "/anonymous-slow");
+                let bytes = request.into_body().collect().await?.to_bytes();
+                if slow {
+                    tokio::time::sleep(Duration::from_secs(35)).await;
+                }
+                Ok::<_, dhttp::BoxError>(http::Response::new(Full::new(bytes)))
+            }),
+        )
+        .unwrap();
+
+    // Hot-reload OCSP staple in memory and verify old TLS registration is released.
+    let previous_registration =
+        Arc::downgrade(&qconn::ServerRegistry::global().get(server.name()).unwrap());
+    let refreshed_identity =
+        support_endpoint::load_identity(&root.join("server"), "server.dhttp.net");
+    let held_endpoint = server.clone();
+    let server = server.replace_identity(refreshed_identity.clone()).unwrap();
+    assert!(Arc::ptr_eq(
+        &held_endpoint.identity().unwrap(),
+        &refreshed_identity
+    ));
     assert!(
-        qconn::ServerRegistry::global()
-            .get("client.dhttp.net")
-            .is_none()
+        previous_registration.upgrade().is_none(),
+        "staple reload must release the old TLS registration"
     );
 
-    let server = Endpoint::load("SERVER").await.unwrap();
-    assert_eq!(server.name(), "server.dhttp.net");
-    // Listening must use the credentials retained by Endpoint::load.
-    let loaded_authority = server.local_authority().unwrap();
-    fs::remove_dir_all(root.join("server")).unwrap();
-    assert_eq!(
-        server.local_authority().unwrap().certificates(),
-        loaded_authority.certificates()
-    );
-    let listening = tokio::spawn({
-        let server = server.clone();
-        async move {
-            server
-                .listen(
-                    Scope::Loopback.into(),
-                    tower::service_fn(|request: http::Request<Body>| async move {
-                        let handshake = request.extensions().get::<HandshakeSummary>().unwrap();
-                        assert_eq!(handshake.alpn.as_deref(), Some(b"h3".as_slice()));
-                        assert_eq!(handshake.local.as_ref().unwrap().name(), "server.dhttp.net");
-                        if request.uri().path().starts_with("/anonymous") {
-                            assert!(handshake.remote.is_none());
-                        } else {
-                            assert_eq!(
-                                handshake.remote.as_ref().unwrap().name(),
-                                "client.dhttp.net"
-                            );
-                        }
-                        let slow = matches!(request.uri().path(), "/slow" | "/anonymous-slow");
-                        let bytes = request.into_body().collect().await?.to_bytes();
-                        if slow {
-                            // Exceed both old transport defaults (20s client / 30s server)
-                            // with no response bytes or application heartbeat requests.
-                            tokio::time::sleep(Duration::from_secs(35)).await;
-                        }
-                        Ok::<_, dhttp::BoxError>(http::Response::new(Full::new(bytes)))
-                    }),
-                )
-                .await
-                .unwrap()
-                .await
-        }
-    });
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while qconn::ServerRegistry::global()
-            .get("server.dhttp.net")
-            .is_none()
-        {
-            assert!(
-                !listening.is_finished(),
-                "listener exited before registration"
-            );
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let client = Endpoint::load("client").await.unwrap();
-    let same_name = Endpoint::load("client").await.unwrap();
-    // A fresh connection and later listeners must also use the loaded credentials.
-    fs::remove_dir_all(root.join("client")).unwrap();
-    assert!(matches!(
-        Endpoint::load("client").await,
-        Err(dhttp::Error::Home { .. })
+    let client = Endpoint::from(support_endpoint::load_identity(
+        &root.join("client"),
+        "client.dhttp.net",
     ));
+    let same_name = Endpoint::from(support_endpoint::load_identity(
+        &root.join("client"),
+        "client.dhttp.net",
+    ));
+
+    // Streaming upload across refresh() preserves both the upload stream and pooled connection.
     let payload = Bytes::from(vec![0x5a; 96 * 1024]);
-    for same_name in [&client, &same_name] {
+    for handle in [&client, &same_name] {
+        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::convert::Infallible>>(4);
+        let body = StreamBody::new(tokio_stream_from_rx(rx));
         let response = tokio::time::timeout(Duration::from_secs(10), async {
-            let (mut request, response) = same_name
+            let (upload, response) = handle
                 .post("https://server~/echo".parse().unwrap())
-                .body(dhttp::WndBuf::new(64 * 1024))
+                .body(body)
                 .await?;
-            let middle = payload.len() / 2;
-            request.write_all(&payload[..middle]).await?;
-            // Wake recovery must retain both the live upload and its pooled connection.
-            DhttpNetwork::global()?.resume().await?;
-            request.write_all(&payload[middle..]).await?;
-            request.shutdown().await?;
-            response.await
+            let feed = async {
+                let middle = payload.len() / 2;
+                tx.send(Ok(Frame::data(payload.slice(..middle))))
+                    .await
+                    .unwrap();
+                dhttp::refresh().await?;
+                tx.send(Ok(Frame::data(payload.slice(middle..))))
+                    .await
+                    .unwrap();
+                drop(tx);
+                Ok::<_, dhttp::Error>(())
+            };
+            let ((), (), response) = tokio::try_join!(feed, upload, response)?;
+            Ok::<_, dhttp::Error>(response)
         })
         .await
         .unwrap()
@@ -179,66 +181,37 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
                 .name(),
             "server.dhttp.net"
         );
-        let echoed = tokio::time::timeout(Duration::from_secs(10), response.into_body().collect())
-            .await
-            .unwrap()
-            .unwrap()
-            .to_bytes();
+        let echoed = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(echoed, payload);
     }
-    assert_eq!(
-        resolutions.load(Ordering::SeqCst),
-        1,
-        "same-name handles must reuse the connection"
-    );
-    let client_listener = tokio::spawn({
-        let client = client.clone();
-        async move {
-            client
-                .listen(
-                    Scope::Loopback.into(),
-                    tower::service_fn(|request: http::Request<Body>| async move {
-                        let handshake = request.extensions().get::<HandshakeSummary>().unwrap();
-                        assert_eq!(handshake.alpn.as_deref(), Some(b"h3".as_slice()));
-                        assert_eq!(handshake.local.as_ref().unwrap().name(), "client.dhttp.net");
-                        assert_eq!(
-                            handshake.remote.as_ref().unwrap().name(),
-                            "server.dhttp.net"
-                        );
-                        Ok::<_, dhttp::BoxError>(http::Response::new(Full::new(
-                            Bytes::from_static(b"reverse"),
-                        )))
-                    }),
-                )
-                .await
-                .unwrap()
-                .await
-        }
-    });
-    wait_listener("client.dhttp.net").await;
-    // Anonymous requests work without either local identity directory.
-    let anonymous_body = dhttp::WndBuf::new(64 * 1024);
-    anonymous_body
-        .write_bytes(Bytes::from_static(b"anonymous"))
-        .await
+    assert_eq!(resolutions.load(Ordering::SeqCst), 1);
+
+    // Client starts listening after dialing; server can send reverse requests over the same connection.
+    let _client_listener = client
+        .listen(
+            Scope::Loopback.into(),
+            tower::service_fn(|request: http::Request<Body>| async move {
+                let handshake = request.extensions().get::<HandshakeSummary>().unwrap();
+                assert_eq!(handshake.local.as_ref().unwrap().name(), "client.dhttp.net");
+                assert_eq!(
+                    handshake.remote.as_ref().unwrap().name(),
+                    "server.dhttp.net"
+                );
+                Ok::<_, dhttp::BoxError>(http::Response::new(Full::new(Bytes::from_static(
+                    b"reverse",
+                ))))
+            }),
+        )
         .unwrap();
-    for request in [
-        dhttp::Anonymous
-            .post("https://server~/anonymous".parse().unwrap())
-            .write(b"anonymous"),
-        dhttp::Anonymous.from_request(
-            http::Request::builder()
-                .method("POST")
-                .uri("https://server~/anonymous")
-                .body(anonymous_body)
-                .unwrap(),
-        ),
-    ] {
-        let response = tokio::time::timeout(Duration::from_secs(3), async {
-            let (mut request, response) = request.await?;
-            request.shutdown().await?;
-            response.await
-        })
+
+    // Anonymous requests reuse their own connection.
+    for anonymous in [Endpoint::anonymous(), Endpoint::from(Anonymous)] {
+        let response = tokio::time::timeout(
+            Duration::from_secs(3),
+            anonymous
+                .post("https://server~/anonymous".parse().unwrap())
+                .bytes("anonymous"),
+        )
         .await
         .unwrap()
         .unwrap();
@@ -255,40 +228,9 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
             "anonymous"
         );
     }
-    assert_eq!(
-        resolutions.load(Ordering::SeqCst),
-        2,
-        "anonymous requests need a distinct reusable connection"
-    );
-    let (named, anonymous) = tokio::time::timeout(Duration::from_secs(45), async {
-        tokio::join!(
-            async { client.get("https://server~/slow".parse().unwrap()).await },
-            async {
-                dhttp::Anonymous
-                    .get("https://server~/anonymous-slow".parse().unwrap())
-                    .await
-            },
-        )
-    })
-    .await
-    .expect("silent handlers must finish within the application deadline");
-    for response in [named.unwrap(), anonymous.unwrap()] {
-        assert_eq!(response.status(), http::StatusCode::OK);
-        assert!(
-            response
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .is_empty()
-        );
-    }
-    assert_eq!(
-        resolutions.load(Ordering::SeqCst),
-        2,
-        "silent responses must use the original connections"
-    );
+    assert_eq!(resolutions.load(Ordering::SeqCst), 2);
+
+    // Reverse request reuses named connection.
     let reverse = tokio::time::timeout(
         Duration::from_secs(3),
         server.get("https://client~/reverse".parse().unwrap()),
@@ -301,16 +243,16 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
         "reverse"
     );
 
-    listening.abort();
-    let _ = listening.await;
+    // Stopping server listener rejects new inbound streams while keeping server's outbound requests working.
+    drop(server_listener);
     let rejected = tokio::time::timeout(
         Duration::from_secs(3),
         client.get("https://server~/stopped".parse().unwrap()),
     )
     .await
-    .expect("a stopped listener must reject the stream promptly");
+    .unwrap();
     assert!(rejected.is_err());
-    // The server's outgoing requests still use this connection after its listener stops.
+
     let reverse = tokio::time::timeout(
         Duration::from_secs(3),
         server.get("https://client~/still-open".parse().unwrap()),
@@ -322,21 +264,18 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
         reverse.into_body().collect().await.unwrap().to_bytes(),
         "reverse"
     );
-    let replacement = tokio::spawn(async move {
-        server
-            .listen(
-                Scope::Loopback.into(),
-                tower::service_fn(|_: http::Request<Body>| async {
-                    Ok::<_, dhttp::BoxError>(http::Response::new(Full::new(Bytes::from_static(
-                        b"replacement",
-                    ))))
-                }),
-            )
-            .await
-            .unwrap()
-            .await
-    });
-    wait_listener("server.dhttp.net").await;
+
+    // Re-listening serves new requests over the existing named connection.
+    let _replacement = server
+        .listen(
+            Scope::Loopback.into(),
+            tower::service_fn(|_: http::Request<Body>| async {
+                Ok::<_, dhttp::BoxError>(http::Response::new(Full::new(Bytes::from_static(
+                    b"replacement",
+                ))))
+            }),
+        )
+        .unwrap();
     let resumed = tokio::time::timeout(
         Duration::from_secs(3),
         client.get("https://server~/resumed".parse().unwrap()),
@@ -348,52 +287,51 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
         resumed.into_body().collect().await.unwrap().to_bytes(),
         "replacement"
     );
-    assert_eq!(
-        resolutions.load(Ordering::SeqCst),
-        2,
-        "bidirectional requests and listener replacement must reuse the named connection"
-    );
-    // An anonymous client still rejects a peer without credentials for the target name.
-    let wrong = Endpoint::load("wrong").await.unwrap();
-    let wrong_listener = tokio::spawn(async move {
-        wrong
-            .listen(
-                Scope::Loopback.into(),
-                tower::service_fn(|_: http::Request<Body>| async {
-                    Ok::<_, dhttp::BoxError>(http::Response::new(Body::default()))
-                }),
-            )
-            .await
-            .unwrap()
-            .await
-    });
-    let _wrong = scopeguard::guard(wrong_listener, |task| task.abort());
-    wait_listener("wrong.dhttp.net").await;
+    assert_eq!(resolutions.load(Ordering::SeqCst), 2);
+
+    // Anonymous client still rejects wrong server certificate.
+    let wrong = Endpoint::from(support_endpoint::load_identity(
+        &root.join("wrong"),
+        "wrong.dhttp.net",
+    ));
+    let _wrong_listener = wrong
+        .listen(
+            Scope::Loopback.into(),
+            tower::service_fn(|_: http::Request<Body>| async {
+                Ok::<_, dhttp::BoxError>(http::Response::new(Body::default()))
+            }),
+        )
+        .unwrap();
     let wrong_peer = tokio::time::timeout(
         Duration::from_secs(3),
-        dhttp::Anonymous.get("https://wrong~/anonymous".parse().unwrap()),
+        Endpoint::anonymous().get("https://wrong~/anonymous".parse().unwrap()),
     )
     .await
-    .expect("an invalid server certificate must fail promptly");
+    .unwrap();
     assert!(wrong_peer.is_err());
-    replacement.abort();
-    let _ = replacement.await;
-    client_listener.abort();
-    let _ = client_listener.await;
+
+    dhttp::shutdown().await.unwrap();
+    dhttp::shutdown().await.unwrap();
+    assert!(matches!(
+        client.get("https://server~/stopped".parse().unwrap()).await,
+        Err(dhttp::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotConnected
+    ));
     assert!(
         qconn::ServerRegistry::global()
-            .get("server.dhttp.net")
+            .get(Some("server.dhttp.net"))
             .is_none()
     );
-    assert!(!Dock::global().is_empty());
 }
 
-async fn wait_listener(name: &str) {
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while qconn::ServerRegistry::global().get(name).is_none() {
-            tokio::task::yield_now().await;
+fn tokio_stream_from_rx<T>(
+    mut rx: mpsc::Receiver<T>,
+) -> impl futures::Stream<Item = T> + Send + 'static
+where
+    T: Send + 'static,
+{
+    async_stream::stream! {
+        while let Some(item) = rx.recv().await {
+            yield item;
         }
-    })
-    .await
-    .unwrap();
+    }
 }

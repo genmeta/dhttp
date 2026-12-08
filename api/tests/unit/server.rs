@@ -1,4 +1,6 @@
 use super::*;
+use bytes::Bytes;
+use http_body::Frame;
 use tower_service::Service as _;
 
 fn empty_request() -> http::Request<dhttp::Body> {
@@ -66,7 +68,7 @@ async fn listener_cancellation_stops_handlers_before_headers_and_pending_respons
         std::result::Result<Frame<Bytes>, dhttp::BoxError>,
     >());
     let operation = scope.register().unwrap();
-    let mut body = OwnedBody::new(body.boxed_unsync(), operation);
+    let mut body = owned_body(body.boxed_unsync(), operation);
     scope.cancel();
     assert!(body.frame().await.unwrap().is_err());
     scope.close().await;
@@ -83,7 +85,7 @@ async fn producer_errors_after_headers_stay_body_errors() {
         Error::producer(std::io::Error::other("body failed")),
     ))]));
     let operation = scope.register().unwrap();
-    let mut body = OwnedBody::new(body.boxed_unsync(), operation);
+    let mut body = owned_body(body.boxed_unsync(), operation);
     assert!(body.frame().await.unwrap().is_err());
     scope.close().await;
 }

@@ -47,9 +47,43 @@ DHttp is **Decentralized HTTP on QUIC and HTTP/3**. It extends HTTP: each endpoi
 
 ## Quick start
 
-### Rust SDK
+### Workspace scope
 
-Add the library and the dependencies used by these examples:
+This checkout contains the Rust HTTP/3 transport and its Node.js and Python SDK.
+Applications own access policy, persistence, logging, and credential provisioning.
+Code using the former `dhttp::access` or `dhttp::log` re-exports can depend directly
+on the separately published `dhttp-access` 0.5 and `dhttp-log` 0.2 crates.
+Programs managing identity directories can continue to use `dhttp-home` 0.6 separately.
+Prepare the OCSP staple before calling `Endpoint::load_from`. After renewal,
+`reload_from` picks up the verified replacement. For owner pinning use
+`dhttp::OwnerHash`, shared with `dhttp-identity`.
+
+Named identity loading in this checkout uses `~/.dhttp/<identity>/ssl`. For a custom
+identity directory use `Endpoint::load_from(path)` (Node.js `loadFrom`, Python `load_from`).
+
+### Building this checkout
+
+This workspace uses the published dquic 0.9.0 transport crates and h3x 0.8.0
+from crates.io. Run the authenticated transport tests with
+`cargo test --locked -p dhttp --test quic_roundtrip -- --include-ignored`.
+These tests generate temporary identities and use real UDP sockets on this machine.
+
+The checkout re-exports qdns as `dhttp::resolve`. Use `NameService::add` to
+register a service implementing both `Resolve` and `Publish`. Lookup-only
+services implement publication as a successful no-op. `SystemDNS` is the
+system backend. DHTTP configures the Dock socket factory at startup and retains
+its active interface sockets. Dock handles reception, STUN and route cleanup.
+
+DHTTP keeps one socket per address selected from netwatcher. It recycles bindings
+when their interface address disappears and replaces failed sockets if the
+address is still selected. Dock handles reception, route registration, and STUN.
+DHTTP resolves IPv4 and IPv6 STUN nodes independently. As soon as nodes are
+available for one family, its existing sockets start discovery on their
+original ports.
+
+### Published Rust SDK (0.7.1)
+
+The following consumer examples use the released dhttp and dyns packages:
 
 ```toml
 [dependencies]
@@ -61,8 +95,8 @@ axum = "0.8"
 ```
 
 Prepare the named identities before running the examples. `Endpoint::load`
-reads `ssl/fullchain.crt`, `ssl/privkey.pem`, and `ssl/ocsp.der` from the identity's
-profile under `DHTTP_HOME` or the default user home. For example,
+reads `ssl/fullchain.crt`, `ssl/privkey.pem`, and `ssl/stapling.ocsp` from the identity's
+profile under `~/.dhttp`. For example,
 `alice.smith~` uses the `alice.smith` profile and identifies
 `alice.smith.dhttp.net`. Named peers need valid OCSP staples; anonymous clients
 still verify the server's certificate and OCSP response.
@@ -204,7 +238,7 @@ validation. Android applications need `INTERNET` and `ACCESS_NETWORK_STATE`;
 embedders that do not initialize `ndk-context` must call
 `dhttp::set_android_context` before network initialization. Call
 `DhttpNetwork::global()?.resume().await` when a mobile app resumes to refresh
-its interface bindings and STUN maintenance.
+its interface bindings. On system wake, the same incremental refresh preserves healthy sockets and streams.
 
 ```sh
 cargo test --locked --workspace --all-features -- --test-threads=1

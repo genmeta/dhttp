@@ -68,13 +68,7 @@ jobs:
             mode=dry-run
           fi
 
-          # Dependencies must precede dependents for per-crate publication.
-          packages=(
-            dhttp-home
-            dhttp-access
-            dhttp-log
-            dhttp
-          )
+          packages=(dhttp)
 
           cargo metadata --format-version 1 > "$RUNNER_TEMP/workspace-metadata.json"
           package_versions="$(

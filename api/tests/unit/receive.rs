@@ -95,7 +95,7 @@ async fn dropping_a_reader_without_polling_it_releases_native_body() {
 #[tokio::test]
 async fn receive_errors_preserve_protocol_codes_and_never_supply_successful_trailers() {
     let body = StreamBody::new(stream::iter(vec![Err::<Frame<Bytes>, _>(
-        h3x::ErrorCode::MessageError.stream("bad body"),
+        dhttp::Http3ErrorCode::MessageError.stream("bad body"),
     )]));
     let (reader, worker) = BodyReader::bridge(body, OperationState::new());
     let task = tokio::spawn(worker);
@@ -103,7 +103,7 @@ async fn receive_errors_preserve_protocol_codes_and_never_supply_successful_trai
     assert_eq!(error.code, ErrorCode::Protocol);
     assert_eq!(
         error.protocol_code,
-        Some(h3x::ErrorCode::MessageError.as_u64())
+        Some(dhttp::Http3ErrorCode::MessageError.as_u64())
     );
     assert_eq!(
         reader.trailers().await.unwrap_err().code,

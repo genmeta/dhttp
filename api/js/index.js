@@ -97,9 +97,9 @@ function pairs(value) {
 }
 function wire(value) {
   const fields = pairs(value); rejectPseudoHeaders(fields, 'HTTP');
-  return fields.map(([name, value]) => ({name, value: Buffer.from(value, HEADER_ENCODING)}));
+  return fields.map(([name, value]) => [name, Buffer.from(value, HEADER_ENCODING)]);
 }
-function fromWire(fields) { return fields.map(({name, value}) => [name, Buffer.from(value).toString(HEADER_ENCODING)]); }
+function fromWire(fields) { return fields.map(([name, value]) => [name, value.toString(HEADER_ENCODING)]); }
 function authority(value, client = null) {
   if (value == null) return null;
   const result = {...value, verify: (data, signature) => syncCall(() => native.verifySignature(value.publicKey, Buffer.from(data), Buffer.from(signature)))};
@@ -215,23 +215,25 @@ class Endpoint {
     const cleanup = () => { if (bodyDone && uploadDone) request.signal.removeEventListener('abort', abort); };
     let uploading = Promise.resolve();
     if (request.body) {
-      uploading = pump(request.body, exchange, options.trailers).finally(() => { uploadDone = true; cleanup(); });
+      uploading = pump(request.body, exchange.upload, options.trailers).finally(() => { uploadDone = true; cleanup(); });
       this._pumps.add(uploading);
       uploading.then(() => this._pumps.delete(uploading), () => this._pumps.delete(uploading));
     }
     try {
       const incoming = await call(() => exchange.response());
+      const reader = incoming.body;
+      const rawHeaders = fromWire(incoming.headers);
       const noBody = request.method === 'HEAD' || EMPTY_BODY_STATUSES.has(incoming.status);
-      const response = new Response(noBody ? null : streamFromNative(incoming, () => { bodyDone = true; cleanup(); }, request.signal), {
-        status: incoming.status, headers: fromWire(incoming.headers),
+      const response = new Response(noBody ? null : streamFromNative(reader, () => { bodyDone = true; cleanup(); }, request.signal), {
+        status: incoming.status, headers: rawHeaders,
       });
       Object.defineProperty(response, 'url', {value: request.url});
       if (noBody) {
         // Drive native EOF even when the Web Response has no consumable body.
-        const finishing = (async () => { while (await call(() => incoming.read()) != null) {} })().finally(() => { bodyDone = true; cleanup(); });
+        const finishing = (async () => { while (await call(() => reader.read()) != null) {} })().finally(() => { bodyDone = true; cleanup(); });
         finishing.catch(() => {});
       }
-      return attach(response, incoming, authority(syncCall(() => incoming.authority())), fromWire(incoming.headers), async () => {
+      return attach(response, reader, authority(syncCall(() => incoming.authority())), rawHeaders, async () => {
         exchange.cancel(); bodyDone = true; await uploading.catch(() => {}); cleanup();
       });
     } catch (error) {
@@ -245,17 +247,19 @@ class Endpoint {
     if (this._closed) throw new DhttpError('endpoint closed', 'ERR_CLOSED');
     const pumps = new Set();
     const callback = new native.NativeHandler(async incoming => {
+      const reader = incoming.body;
       try {
-      const request = new Request(incoming.url, {method: incoming.method, headers: fromWire(incoming.headers),
-        ...(incoming.method === 'GET' || incoming.method === 'HEAD' ? {} : {body: streamFromNative(incoming), duplex: 'half'})});
+      const rawHeaders = fromWire(incoming.headers);
+      const request = new Request(incoming.url, {method: incoming.method, headers: rawHeaders,
+        ...(incoming.method === 'GET' || incoming.method === 'HEAD' ? {} : {body: streamFromNative(reader), duplex: 'half'})});
       const controller = new AbortController();
       Object.defineProperty(request, 'signal', {value: controller.signal});
-      attach(request, incoming, authority(syncCall(() => incoming.authority())), fromWire(incoming.headers), null);
+      attach(request, reader, authority(syncCall(() => incoming.authority())), rawHeaders, null);
       Object.defineProperty(request, 'localAuthority', {value: authority(syncCall(() => incoming.localAuthority()), incoming)});
       if (incoming.method === 'GET' || incoming.method === 'HEAD') {
-        (async () => { while (await incoming.read() != null) {} })().catch(() => {});
+        (async () => { while (await reader.read() != null) {} })().catch(() => {});
       }
-      const stopped = incoming.closed().then(() => {
+      const stopped = reader.closed().then(() => {
         controller.abort(new DhttpError('request cancelled', 'ERR_CANCELLED'));
         return {closed: true};
       });
@@ -263,10 +267,10 @@ class Endpoint {
       if (response?.closed) throw controller.signal.reason;
       if (!(response instanceof Response)) throw new TypeError('handler must return a Response');
       const writer = incoming.respond(response.status, wire(response.rawHeaders ?? response.headers));
-      const uploading = pump(response.body, writer, response.trailers).finally(() => incoming.cancel());
+      const uploading = pump(response.body, writer, response.trailers).finally(() => reader.cancel());
       pumps.add(uploading);
       uploading.then(() => pumps.delete(uploading), () => pumps.delete(uploading));
-      } catch (error) { incoming.cancel(); throw error; }
+      } catch (error) { reader.cancel(); throw error; }
     });
     const inner = await call(() => this._native.listen(Array.from(scopes), callback));
     const keepAlive = setInterval(() => {}, 2 ** 30);
