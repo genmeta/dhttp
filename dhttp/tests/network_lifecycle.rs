@@ -146,14 +146,24 @@ async fn network_initializes_once_and_rebinds_on_socket_close() {
     assert!(futures::poll!(&mut waiter).is_pending());
     drop(waiter);
     assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
+    let mut followers = Box::pin(futures::future::join_all(
+        std::iter::repeat_with(request).take(19),
+    ));
+    assert!(futures::poll!(&mut followers).is_pending());
     resolver.release.notify_one();
-    assert!(
-        tokio::time::timeout(limit, first)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_err()
-    );
+    let (leader, followers) = tokio::time::timeout(limit, async { tokio::join!(first, followers) })
+        .await
+        .unwrap();
+    let Some(Error::Quic(leader_error)) = leader.unwrap().err() else {
+        panic!("a missing DNS result must preserve the QUIC error category");
+    };
+    for follower in followers {
+        let Some(Error::Quic(error)) = follower.err() else {
+            panic!("a shared dial failure must preserve the QUIC error category");
+        };
+        assert!(Arc::ptr_eq(&leader_error, &error));
+    }
+    assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
 
     for socket in old {
         assert!(
