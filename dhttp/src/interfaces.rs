@@ -2,7 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    io,
+    env, io,
     net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
@@ -44,7 +44,18 @@ fn stopped() -> io::Error {
     )
 }
 
-async fn subscribe() -> io::Result<(netwatcher::AsyncWatch, HashSet<InterfaceAddress>)> {
+fn parse_nic_names(value: &str) -> HashSet<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn subscribe(
+    nic_names: Option<&HashSet<String>>,
+) -> io::Result<(netwatcher::AsyncWatch, HashSet<InterfaceAddress>)> {
     let mut watcher = netwatcher::watch_interfaces_async::<netwatcher::async_adapter::Tokio>()
         .map_err(io::Error::other)?;
     let snapshot = watcher.changed().await.interfaces;
@@ -54,12 +65,22 @@ async fn subscribe() -> io::Result<(netwatcher::AsyncWatch, HashSet<InterfaceAdd
         drop(snapshot);
         netwatcher::list_interfaces().map_err(io::Error::other)?
     };
-    Ok((watcher, interfaces(&snapshot)))
+    Ok((watcher, interfaces(&snapshot, nic_names)))
 }
 
 impl Interfaces {
     pub(crate) async fn init() -> io::Result<Self> {
-        let (mut watcher, mut desired) = subscribe().await?;
+        let nic_names = match env::var("DHTTP_NIC_NAMES") {
+            Ok(value) => Some(parse_nic_names(&value)),
+            Err(env::VarError::NotPresent) => None,
+            Err(env::VarError::NotUnicode(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "DHTTP_NIC_NAMES must be valid Unicode",
+                ));
+            }
+        };
+        let (mut watcher, mut desired) = subscribe(nic_names.as_ref()).await?;
         qtransport::router::QuicRouter::global();
         let dock = Dock::global();
         dock.with_socket_factory(Arc::new(|addr| {
@@ -88,13 +109,13 @@ impl Interfaces {
             loop {
                 let reply = tokio::select! {
                     update = watcher.changed() => {
-                        desired = interfaces(&update.interfaces);
+                        desired = interfaces(&update.interfaces, nic_names.as_ref());
                         let _ = refresh_dns.send(());
                         None
                     }
                     command = requests.recv() => {
                         let Some(reply) = command else { break };
-                        match subscribe().await {
+                        match subscribe(nic_names.as_ref()).await {
                             Ok(current) => (watcher, desired) = current,
                             Err(error) => {
                                 let _ = reply.send(Err(error));
@@ -320,7 +341,10 @@ enum Ipv6State {
     Unusable,
 }
 
-fn interfaces(snapshot: &HashMap<u32, netwatcher::Interface>) -> HashSet<InterfaceAddress> {
+fn interfaces(
+    snapshot: &HashMap<u32, netwatcher::Interface>,
+    nic_names: Option<&HashSet<String>>,
+) -> HashSet<InterfaceAddress> {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     let ipv6_state = {
         use socket2::{Domain, Socket, Type};
@@ -335,7 +359,7 @@ fn interfaces(snapshot: &HashMap<u32, netwatcher::Interface>) -> HashSet<Interfa
     };
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let ipv6_state = |_: &str, _: Ipv6Addr| None;
-    select_interfaces(snapshot, ipv6_state)
+    select_interfaces(snapshot, nic_names, ipv6_state)
 }
 
 fn is_fake_ip_v4(ip: std::net::Ipv4Addr) -> bool {
@@ -346,20 +370,26 @@ fn is_fake_ip_v4(ip: std::net::Ipv4Addr) -> bool {
 
 fn select_interfaces(
     snapshot: &HashMap<u32, netwatcher::Interface>,
+    nic_names: Option<&HashSet<String>>,
     ipv6_state: impl Fn(&str, Ipv6Addr) -> Option<Ipv6State>,
 ) -> HashSet<InterfaceAddress> {
     let mut current = HashSet::new();
     for interface in snapshot.values() {
-        if interface.index == 0 || excluded_interface(&interface.name, std::env::consts::OS) {
+        if interface.index == 0 {
             continue;
         }
-        // An interface carrying a 198.18.0.0/15 fake-IP address is a local proxy TUN;
-        // skip the entire interface so its companion fake-IPv6 ULA is not bound either.
-        if interface
-            .ips
-            .iter()
-            .any(|record| matches!(record.ip, IpAddr::V4(ip) if is_fake_ip_v4(ip)))
-        {
+        let selected = match nic_names {
+            Some(names) => names.contains(&interface.name),
+            None => {
+                // Skip proxy TUNs carrying fake IPv4 addresses, including their companion fake IPv6 addresses.
+                !excluded_interface(&interface.name, env::consts::OS)
+                    && !interface
+                        .ips
+                        .iter()
+                        .any(|record| matches!(record.ip, IpAddr::V4(ip) if is_fake_ip_v4(ip)))
+            }
+        };
+        if !selected {
             continue;
         }
         let skip_v6 = skipped_ipv6_addresses(interface, &ipv6_state);

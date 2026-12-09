@@ -142,7 +142,7 @@ fn interface_snapshot_filters_unusable_addresses() {
             },
         ),
     ]);
-    let current = interfaces(&snapshot);
+    let current = interfaces(&snapshot, None);
     let addresses: std::collections::HashSet<_> = current.iter().map(|key| key.addr).collect();
     assert_eq!(
         addresses,
@@ -155,6 +155,58 @@ fn interface_snapshot_filters_unusable_addresses() {
             .iter()
             .all(|key| key.name == "test7" && key.index == 7)
     );
+}
+
+#[test]
+fn explicit_nic_names_replace_default_interface_selection() {
+    let virtual_nic = if env::consts::OS == "windows" {
+        "VMware Network Adapter VMnet1"
+    } else {
+        "vmnet1"
+    };
+    let snapshot = [
+        (7, "ethernet", ["10.0.0.1", "fe80::1"]),
+        (8, "Ethernet", ["10.0.0.2", "fe80::2"]),
+        (9, virtual_nic, ["192.168.1.1", "fe80::3"]),
+        (10, "tun0", ["198.18.0.1", "192.168.2.1"]),
+        (0, "invalid", ["10.0.0.3", "fe80::4"]),
+    ]
+    .map(|(index, name, ips)| {
+        (
+            index,
+            netwatcher::Interface {
+                index,
+                name: name.into(),
+                hw_addr: String::new(),
+                ips: ips
+                    .map(|ip| netwatcher::IpRecord {
+                        ip: ip.parse().unwrap(),
+                        prefix_len: 0,
+                    })
+                    .into(),
+            },
+        )
+    })
+    .into();
+    let names = parse_nic_names(&format!(
+        " ethernet, {virtual_nic}, , tun0, invalid, ethernet "
+    ));
+    let selected = select_interfaces(&snapshot, Some(&names), |_, _| None);
+    assert_eq!(
+        selected
+            .iter()
+            .map(|key| (key.index, key.addr))
+            .collect::<HashSet<_>>(),
+        HashSet::from([
+            (7, "10.0.0.1:0".parse().unwrap()),
+            (9, "192.168.1.1:0".parse().unwrap()),
+            (10, "192.168.2.1:0".parse().unwrap()),
+        ])
+    );
+    for value in ["", ", ,", "missing"] {
+        let names = parse_nic_names(value);
+        assert!(select_interfaces(&snapshot, Some(&names), |_, _| None).is_empty());
+    }
 }
 
 #[test]
@@ -232,7 +284,7 @@ fn interface_snapshot_preserves_platform_names_and_virtual_networks() {
                 })
                 .into(),
         };
-        let current = interfaces(&HashMap::from([(7, interface)]));
+        let current = interfaces(&HashMap::from([(7, interface)]), None);
         assert_eq!(current.len(), 3, "interface {name:?}");
         assert!(current.iter().all(|key| key.name == name && key.index == 7));
     }
@@ -358,7 +410,7 @@ fn interface_snapshot_excludes_auxiliary_names_only_on_matching_platforms() {
                     })
                     .into(),
             };
-            let current = interfaces(&HashMap::from([(7, interface)]));
+            let current = interfaces(&HashMap::from([(7, interface)]), None);
             assert_eq!(
                 current.len(),
                 if excluded_on.contains(&std::env::consts::OS) {
@@ -424,7 +476,7 @@ fn link_local_and_fake_ip_tunnels_are_skipped_and_routed_tunnels_are_kept() {
             },
         )
     });
-    let current = interfaces(&snapshot.into());
+    let current = interfaces(&snapshot.into(), None);
     let addresses: HashSet<_> = current.iter().map(|key| (key.index, key.addr)).collect();
     assert_eq!(
         addresses,
@@ -470,7 +522,7 @@ fn temporary_and_unusable_ipv6_addresses_are_filtered_properly() {
     let stable: Ipv6Addr = stable.parse().unwrap();
     let unknown: Ipv6Addr = unknown.parse().unwrap();
     let deprecated: Ipv6Addr = deprecated.parse().unwrap();
-    let selected = select_interfaces(&snapshot.into(), |_, ip| {
+    let selected = select_interfaces(&snapshot.into(), None, |_, ip| {
         if ip == unknown {
             None
         } else if ip == deprecated {

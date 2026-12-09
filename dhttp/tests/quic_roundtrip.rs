@@ -49,7 +49,10 @@ impl Resolve for PeerResolver {
     ) -> ResolveFuture<'a> {
         async move {
             self.1.fetch_add(1, Ordering::SeqCst);
-            assert!(matches!(name, "server.dhttp.net" | "wrong.dhttp.net"));
+            assert!(matches!(
+                name,
+                "server.dhttp.net" | "client.dhttp.net" | "wrong.dhttp.net"
+            ));
             assert!(family.is_none());
             Ok(futures::stream::iter([(Source::System, self.0)]).boxed())
         }
@@ -186,7 +189,17 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
     }
     assert_eq!(resolutions.load(Ordering::SeqCst), 1);
 
-    // Client starts listening after dialing; server can send reverse requests over the same connection.
+    // An inbound connection from a named client must not pollute the server's outbound pool.
+    let unlistening = tokio::time::timeout(
+        Duration::from_secs(3),
+        server.get("https://client~/before-listen".parse().unwrap()),
+    )
+    .await
+    .unwrap();
+    assert!(unlistening.is_err());
+    assert_eq!(resolutions.load(Ordering::SeqCst), 2);
+
+    // Client starts listening; server dials its own outbound connection to client.
     let _client_listener = client
         .listen(
             Scope::Loopback.into(),
@@ -228,9 +241,9 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
             "anonymous"
         );
     }
-    assert_eq!(resolutions.load(Ordering::SeqCst), 2);
+    assert_eq!(resolutions.load(Ordering::SeqCst), 3);
 
-    // Reverse request reuses named connection.
+    // Outbound request from server to client dials independently instead of reusing client's inbound connection.
     let reverse = tokio::time::timeout(
         Duration::from_secs(3),
         server.get("https://client~/reverse".parse().unwrap()),
@@ -242,6 +255,7 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
         reverse.into_body().collect().await.unwrap().to_bytes(),
         "reverse"
     );
+    assert_eq!(resolutions.load(Ordering::SeqCst), 4);
 
     // Stopping server listener rejects new inbound streams while keeping server's outbound requests working.
     drop(server_listener);
@@ -287,7 +301,7 @@ async fn injected_resolver_drives_authenticated_http3_over_udp() {
         resumed.into_body().collect().await.unwrap().to_bytes(),
         "replacement"
     );
-    assert_eq!(resolutions.load(Ordering::SeqCst), 2);
+    assert_eq!(resolutions.load(Ordering::SeqCst), 4);
 
     // Anonymous client still rejects wrong server certificate.
     let wrong = Endpoint::from(support_endpoint::load_identity(

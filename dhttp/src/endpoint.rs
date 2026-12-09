@@ -342,7 +342,7 @@ impl Endpoint {
             let registered = qconn::ServerRegistry::global()
                 .get(Some(current.name()))
                 .ok_or_else(|| io::Error::other("listener TLS registration disappeared"))?;
-            let quic = configure_quic(qconn::QuicEndpoint::from(replacement.clone()), true)?;
+            let quic = configure_quic(qconn::QuicEndpoint::from(replacement.clone()))?;
             net.register(self, quic, registered.scopes)?;
         }
         *current = replacement;
@@ -475,7 +475,7 @@ impl Endpoint {
             .identity
             .read()
             .unwrap_or_else(|error| error.into_inner());
-        let quic = configure_quic(qconn::QuicEndpoint::from(identity.clone()), true)?;
+        let quic = configure_quic(qconn::QuicEndpoint::from(identity.clone()))?;
         let service = service
             .map_err(Into::into)
             .map_response(|res| res.map(|body| body.map_err(Into::into).boxed_unsync()))
@@ -594,7 +594,7 @@ fn unregister(name: &str, slot: &ListenerSlot) {
     };
 }
 
-/// Only the endpoint names participate in pooling; credentials are used on cache miss.
+/// Outbound pool key: only the endpoint names participate in pooling; credentials are used on cache miss.
 #[derive(Clone)]
 struct ConnectionKey {
     local: Endpoint,
@@ -653,7 +653,7 @@ impl Network {
     ) -> Result<()> {
         let endpoint = endpoint.clone();
         quic.listen(scopes, move |accepted| {
-            if let Err(error) = self.accept(&endpoint, accepted) {
+            if let Err(error) = self.accept(accepted) {
                 tracing::debug!(endpoint = ?endpoint.name(), %error, "HTTP/3 setup failed");
             }
         })?;
@@ -681,19 +681,7 @@ impl Network {
         servers.spawn(self.serve_connection(h3));
     }
 
-    fn accept(
-        &'static self,
-        endpoint: &Endpoint,
-        (remote, local, connection): qconn::Accepted,
-    ) -> Result<()> {
-        let key = remote.as_ref().map(|peer| ConnectionKey {
-            local: endpoint.clone(),
-            remote: Arc::from(peer.name()),
-        });
-        let callback: h3x::UnreusableCallback<_> = match &key {
-            Some(key) => self.pool.on_unreusable(key.clone()),
-            None => Box::new(|_| {}),
-        };
+    fn accept(&'static self, (remote, local, connection): qconn::Accepted) -> Result<()> {
         let transport = QuicTransport::new(connection, Some(local), remote, h3x::Role::Server)?;
         let mut servers = self
             .servers
@@ -703,10 +691,7 @@ impl Network {
             close_transport(&transport);
             return Err(error);
         }
-        let h3 = H3::new(transport, h3x::Settings::default(), callback)?;
-        if let Some(key) = key {
-            let _ = self.pool.insert(key, h3.clone());
-        }
+        let h3 = H3::new(transport, h3x::Settings::default(), |_| {})?;
         self.start_serving(&mut servers, h3);
         Ok(())
     }
@@ -828,24 +813,15 @@ async fn connect(
     let net = network()?;
     net.ensure_running()?;
     let identity = key.local.identity();
-    let named = identity.is_some();
-    let quic = configure_quic(qconn::QuicEndpoint::from(identity), named)?;
+    let quic = configure_quic(qconn::QuicEndpoint::from(identity))?;
     let (local, remote, connection) =
         connection_timeout(async { Ok(quic.connect(key.remote.to_string()).await?) }).await?;
     let transport = QuicTransport::new(connection, local, Some(remote), h3x::Role::Client)?;
-    let mut servers = net
-        .servers
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     if let Err(error) = net.ensure_running() {
         close_transport(&transport);
         return Err(error);
     }
-    let h3 = H3::new(transport, h3x::Settings::default(), on_unreusable)?;
-    if named {
-        net.start_serving(&mut servers, h3.clone());
-    }
-    Ok(h3)
+    Ok(H3::new(transport, h3x::Settings::default(), on_unreusable)?)
 }
 
 struct CancelOnDrop<W: CancelStream>(Option<W>);
