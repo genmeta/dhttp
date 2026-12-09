@@ -795,7 +795,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2239,9 +2239,9 @@ dependencies = [
 
 [[package]]
 name = "qudp"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b36d379b38ad0beb8bec51e324a95a81bf1ec77a8f7174b2736b282d025acda"
+checksum = "67e42dedc1ed1dad1e3b350836019d21d2203f6ef6e6603861e351af69c990e1"
 dependencies = [
  "bytes",
  "cfg-if",
@@ -2252,7 +2252,7 @@ dependencies = [
  "socket2",
  "tokio",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
