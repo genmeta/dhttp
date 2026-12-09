@@ -342,7 +342,7 @@ impl Endpoint {
             let registered = qconn::ServerRegistry::global()
                 .get(Some(current.name()))
                 .ok_or_else(|| io::Error::other("listener TLS registration disappeared"))?;
-            let quic = configure_quic(qconn::QuicEndpoint::from(replacement.clone()))?;
+            let quic = configure_quic(qconn::QuicEndpoint::from(replacement.clone()), false)?;
             net.register(self, quic, registered.scopes)?;
         }
         *current = replacement;
@@ -475,7 +475,7 @@ impl Endpoint {
             .identity
             .read()
             .unwrap_or_else(|error| error.into_inner());
-        let quic = configure_quic(qconn::QuicEndpoint::from(identity.clone()))?;
+        let quic = configure_quic(qconn::QuicEndpoint::from(identity.clone()), false)?;
         let service = service
             .map_err(Into::into)
             .map_response(|res| res.map(|body| body.map_err(Into::into).boxed_unsync()))
@@ -726,7 +726,7 @@ impl Network {
                         },
                     };
                     let service = slot.as_ref().and_then(|slot| {
-                        (requests.len() < MAX_REQUESTS_PER_CONNECTION)
+                        (requests.len() < MAX_REQUESTS_PER_CONNECTION && admits_requests(h3.transport()))
                             .then(|| {
                                 slot.lock()
                                     .unwrap_or_else(|error| error.into_inner())
@@ -758,6 +758,25 @@ impl Network {
 
 fn stopped() -> Error {
     io::Error::new(io::ErrorKind::NotConnected, "DHTTP network is shut down").into()
+}
+
+fn admits_requests(transport: &QuicTransport) -> bool {
+    if transport.role == h3x::Role::Server {
+        return true;
+    }
+
+    // A peer can open a reverse stream only on a path currently permitted by
+    // the local listener. Streams do not identify which QUIC path carried
+    // their frames, so all validated paths must be within its current scope.
+    transport
+        .handshake
+        .local
+        .as_ref()
+        .and_then(|local| qconn::ServerRegistry::global().get(Some(local.name())))
+        .is_some_and(|listener| {
+            let paths = transport.connection.validated_paths();
+            !paths.is_empty() && paths.iter().all(|path| path.belongs_to(listener.scopes))
+        })
 }
 
 async fn connection_timeout<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
@@ -813,15 +832,29 @@ async fn connect(
     let net = network()?;
     net.ensure_running()?;
     let identity = key.local.identity();
-    let quic = configure_quic(qconn::QuicEndpoint::from(identity))?;
+    // Released DHTTP peers use an authenticated incoming connection for
+    // subsequent requests to the same named peer.
+    let allow_reverse_streams = key
+        .local
+        .name()
+        .is_some_and(|name| qconn::ServerRegistry::global().get(Some(name)).is_some());
+    let quic = configure_quic(qconn::QuicEndpoint::from(identity), allow_reverse_streams)?;
     let (local, remote, connection) =
         connection_timeout(async { Ok(quic.connect(key.remote.to_string()).await?) }).await?;
     let transport = QuicTransport::new(connection, local, Some(remote), h3x::Role::Client)?;
+    let mut servers = net
+        .servers
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     if let Err(error) = net.ensure_running() {
         close_transport(&transport);
         return Err(error);
     }
-    Ok(H3::new(transport, h3x::Settings::default(), on_unreusable)?)
+    let h3 = H3::new(transport, h3x::Settings::default(), on_unreusable)?;
+    if allow_reverse_streams {
+        net.start_serving(&mut servers, h3.clone());
+    }
+    Ok(h3)
 }
 
 struct CancelOnDrop<W: CancelStream>(Option<W>);

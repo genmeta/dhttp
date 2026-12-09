@@ -358,3 +358,167 @@ fn replaces_valid_staple_before_network_initialization() {
     assert_eq!(replacement.identity().unwrap().ocsp(), staple);
     assert_eq!(alias.identity().unwrap().ocsp(), staple);
 }
+
+#[path = "../support/credentials.rs"]
+mod credentials;
+
+#[tokio::test]
+#[ignore = "requires OpenSSL and local UDP socket permission"]
+async fn listening_client_serves_a_legacy_peers_request_on_its_outbound_connection() {
+    use futures::StreamExt;
+    #[derive(Debug)]
+    struct DirectPeer(qdns::EndpointAddr);
+
+    impl fmt::Display for DirectPeer {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("legacy reverse stream test peer")
+        }
+    }
+
+    impl qdns::Resolve for DirectPeer {
+        fn lookup<'a>(
+            &'a self,
+            name: &'a str,
+            _: &'a str,
+            _: Option<qdns::Family>,
+        ) -> qdns::ResolveFuture<'a> {
+            Box::pin(async move {
+                assert_eq!(name, "legacy.dhttp.net");
+                let answers = [(qdns::Source::System, self.0)];
+                Ok(futures::stream::iter(answers).boxed())
+            })
+        }
+    }
+
+    impl qdns::Publish for DirectPeer {
+        fn publish<'a>(
+            &'a self,
+            _: &mut dyn Iterator<Item = qdns::EndpointAddr>,
+        ) -> qdns::PublishFuture<'a> {
+            Box::pin(ready(Ok(())))
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    credentials::generate(
+        home.path(),
+        &[
+            ("legacy", "legacy.dhttp.net"),
+            ("client", "client.dhttp.net"),
+        ],
+    );
+    let socket = qprotocol::Dock::global()
+        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
+        .unwrap();
+    init().await.unwrap();
+    let ca = std::fs::read(home.path().join("ca.crt")).unwrap();
+    qtls::RootCerts::set(
+        rustls_pemfile::certs(&mut ca.as_slice())
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap(),
+    )
+    .unwrap();
+    qdns::NameService::add(Arc::new(DirectPeer(qdns::EndpointAddr::direct(
+        socket.socket().address(),
+    ))));
+
+    let legacy_identity =
+        support_endpoint::load_identity(&home.path().join("legacy"), "legacy.dhttp.net");
+    let (accepted, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+    configure_quic(qconn::QuicEndpoint::from(legacy_identity), true)
+        .unwrap()
+        .listen(qconn::Scope::Loopback, move |connection| {
+            accepted.send(connection).unwrap();
+        })
+        .unwrap();
+
+    let client = Endpoint::from(support_endpoint::load_identity(
+        &home.path().join("client"),
+        "client.dhttp.net",
+    ));
+    let listener = client
+        .listen(
+            qconn::Scope::Loopback.into(),
+            service(|request: http::Request<Body>| async move {
+                let handshake = request
+                    .extensions()
+                    .get::<qtls::HandshakeSummary>()
+                    .unwrap();
+                assert_eq!(
+                    handshake.remote.as_ref().unwrap().name(),
+                    "legacy.dhttp.net"
+                );
+                assert_eq!(request.uri().path(), "/reverse");
+                Ok(http::Response::new(Full::new(Bytes::from_static(
+                    b"reverse",
+                ))))
+            }),
+        )
+        .unwrap();
+
+    let legacy = tokio::time::timeout(Duration::from_secs(5), async {
+        let serving = async {
+            let (remote, local, connection) = incoming.recv().await.unwrap();
+            let transport = QuicTransport::new(connection, Some(local), remote, h3x::Role::Server)?;
+            let h3 = H3::new(transport, h3x::Settings::default(), |_| {})?;
+            let app = service(|_: http::Request<Body>| async {
+                Ok(http::Response::new(Full::new(Bytes::from_static(b"warm"))))
+            });
+            let (writer, reader) = h3.accept_bi().await?;
+            handle_request(
+                app,
+                writer,
+                reader,
+                h3.qpack().clone(),
+                h3.transport().handshake.clone(),
+            )
+            .await?;
+            Ok::<_, Error>(h3)
+        };
+        let (response, h3) = tokio::try_join!(
+            client.get("https://legacy.dhttp.net/warm".parse().unwrap()),
+            serving
+        )?;
+        assert_eq!(response.into_body().collect().await?.to_bytes(), "warm");
+        Ok::<_, Error>(h3)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    // Old DHTTP opens a reverse stream on the same connection it accepted.
+    let reverse = || async {
+        let (writer, reader) = legacy.open_bi().await?;
+        let qpack = legacy.qpack().clone();
+        let request = http::Request::get("https://client.dhttp.net/reverse")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let sent = async {
+            match writer.write_request(request, qpack.clone()).await {
+                Err(error) if error.code == h3x::ErrorCode::NoError => Ok(()),
+                result => result,
+            }
+        };
+        let (_, response) =
+            tokio::try_join!(sent, reader.read_response(http::Method::GET, qpack.clone()))?;
+        Ok::<_, h3x::Error>(response)
+    };
+    let response = tokio::time::timeout(Duration::from_secs(5), reverse())
+        .await
+        .expect("the old peer received reverse-stream credit")
+        .unwrap();
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        "reverse"
+    );
+
+    drop(listener);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), reverse())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    qconn::ServerRegistry::global().remove("legacy.dhttp.net");
+    shutdown().await.unwrap();
+}

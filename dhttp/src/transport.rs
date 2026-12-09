@@ -17,15 +17,20 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// Permit long-running handlers without application heartbeats.
 pub(crate) const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
-pub(crate) fn configure_quic(mut endpoint: qconn::QuicEndpoint) -> crate::Result<qconn::QuicEndpoint> {
+pub(crate) fn configure_quic(
+    mut endpoint: qconn::QuicEndpoint,
+    allow_reverse_streams: bool,
+) -> crate::Result<qconn::QuicEndpoint> {
     for role in [QuicRole::Client, QuicRole::Server] {
         endpoint
             .set_parameters(role, ParameterId::MaxIdleTimeout, CONNECTION_IDLE_TIMEOUT)
             .map_err(io::Error::other)?;
     }
-    endpoint
-        .set_parameters(QuicRole::Client, ParameterId::InitialMaxStreamsBidi, 0u32)
-        .map_err(io::Error::other)?;
+    if !allow_reverse_streams {
+        endpoint
+            .set_parameters(QuicRole::Client, ParameterId::InitialMaxStreamsBidi, 0u32)
+            .map_err(io::Error::other)?;
+    }
     Ok(endpoint)
 }
 
