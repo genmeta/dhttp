@@ -39,3 +39,7 @@ pub type BoxFuture<T> =
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
 mod test_support;
+
+#[cfg(all(test, feature = "home"))]
+#[path = "../tests/support/ocsp_http.rs"]
+mod test_ocsp_http;
