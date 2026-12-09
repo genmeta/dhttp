@@ -1,5 +1,7 @@
 #[path = "support/network.rs"]
 mod network;
+#[path = "support/quic_connection.rs"]
+mod quic_connection;
 #[path = "support/endpoint.rs"]
 mod support_endpoint;
 
@@ -74,22 +76,7 @@ async fn listener_registers_synchronously_and_releases_on_drop() {
     }
 
     // Rejecting an unsupported ALPN at the H3 boundary must preserve the listener.
-    let parameters = qbase::param::ArcParameters::new(
-        qbase::role::Role::Server,
-        std::sync::Arc::new(qbase::param::ClientParameters::default()),
-        std::sync::Arc::new(qbase::param::ServerParameters::default()),
-    );
-    let streams = qconn::DataStreams::new(
-        parameters,
-        Box::new(qbase::sid::handy::DemandConcurrency),
-        qconn::ArcReliableFrames::with_capacity(0),
-        Default::default(),
-    );
-    let connection = qconn::ArcConnection::new(
-        Bytes::from_static(b"h2"),
-        streams,
-        qtransport::terminate::ArcTerminator::no_error(),
-    );
+    let (connection, _terminator) = quic_connection::connection(b"h2");
     (first.accept_cb)((
         None,
         endpoint.local_authority().unwrap().unwrap(),
