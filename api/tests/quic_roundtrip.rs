@@ -183,7 +183,7 @@ async fn acceptance() {
     assert_eq!(read_body(&response).await.unwrap(), "anonymous");
     assert!(response.body().trailers().await.unwrap().is_empty());
 
-    // Bidirectional requests reuse authenticated core connections.
+    // Both endpoints can independently dial each other over authenticated connections.
     let reverse_listener = alice
         .listen(
             dhttp::Scope::Loopback.into(),
