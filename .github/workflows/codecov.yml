@@ -35,7 +35,7 @@ jobs:
           cargo llvm-cov clean --workspace
           cargo test --locked --all-features --workspace -- --test-threads=1
           export DHTTP_TEST_OPENSSL="$(command -v openssl)"
-          cargo test --locked -p dhttp-api --test quic_roundtrip -- --include-ignored --test-threads=1
+          cargo test --locked --all-features --workspace -- --ignored --test-threads=1
           export DHTTP_TEST_PROFILE_ROOT="$RUNNER_TEMP/sdk-fixtures"
           cargo run --locked -p dhttp-api --example sdk_credentials -- "$DHTTP_TEST_PROFILE_ROOT"
           npm --prefix api run build

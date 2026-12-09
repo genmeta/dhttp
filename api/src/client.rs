@@ -4,7 +4,6 @@ use http_body_util::BodyExt;
 use qtls::{CertificateDer, PemObject, PrivateKeyDer};
 use std::{
     future::Future,
-    io,
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -310,8 +309,8 @@ async fn read_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
         if metadata.permissions().mode() & 0o777 != 0o400 {
             return Err(file_error(
                 path,
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
                     "private key must have mode 0400",
                 ),
             ));
