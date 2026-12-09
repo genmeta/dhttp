@@ -43,6 +43,7 @@ jobs:
           # Preserve the N-API coverage object before the PyO3 build replaces it.
           native_target="$(cargo metadata --locked --no-deps --format-version 1 | python -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
           native_hash="$(sha256sum "$native_target/debug/libdhttp_api.so" | cut -d ' ' -f1)"
+          mkdir -p "$native_target/debug/deps"
           cp "$native_target/debug/libdhttp_api.so" "$native_target/debug/deps/libdhttp_api-$native_hash.so"
           maturin develop --locked --manifest-path api/Cargo.toml
           python -m unittest discover -s api/tests -p test_python_sdk.py -v
