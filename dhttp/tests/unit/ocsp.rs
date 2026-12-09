@@ -140,3 +140,43 @@ fn cache_is_replaced_atomically_with_a_private_file() {
         assert_eq!(mode & 0o777, 0o600);
     }
 }
+
+#[tokio::test]
+async fn responder_rejects_invalid_endpoints_and_oversized_responses() {
+    use tokio::net::TcpListener;
+
+    for (url, message) in [
+        ("/ocsp", "invalid responder authority"),
+        (
+            "http://user@example.test/ocsp",
+            "invalid responder authority",
+        ),
+        ("ftp://example.test/ocsp", "unsupported responder scheme"),
+    ] {
+        let error = fetch_responder(url, vec![1], &[]).await.unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+    }
+
+    for (status, response, message) in [
+        (
+            "503 Service Unavailable",
+            Vec::new(),
+            "responder returned 503",
+        ),
+        ("200 OK", vec![0; 64 * 1024 + 1], "response exceeds 64KiB"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serve = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            crate::test_ocsp_http::respond(socket, status, &response)
+                .await
+                .1
+        });
+        let error = fetch_responder(&format!("http://{address}/ocsp"), vec![1, 2], &[])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+        assert_eq!(serve.await.unwrap(), vec![1, 2]);
+    }
+}
