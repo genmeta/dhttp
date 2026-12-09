@@ -1,9 +1,9 @@
 #[path = "support/network.rs"]
 mod network;
-#[path = "support/quic_connection.rs"]
-mod quic_connection;
-#[path = "support/endpoint.rs"]
-mod support_endpoint;
+#[path = "support/mod.rs"]
+mod test_support;
+
+use test_support::{endpoint as support_endpoint, quic_connection};
 
 use std::{
     convert::Infallible,

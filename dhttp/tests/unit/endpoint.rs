@@ -1,5 +1,4 @@
-#[path = "../support/endpoint.rs"]
-mod support_endpoint;
+use crate::test_support::{credentials, endpoint as support_endpoint};
 #[path = "../support/transport.rs"]
 mod transport;
 
@@ -333,7 +332,7 @@ fn replaces_valid_staple_before_network_initialization() {
 
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("alice/ssl");
-    crate::test_credentials::generate(root.path(), &[("alice", "alice.dhttp.net")]);
+    credentials::generate(root.path(), &[("alice", "alice.dhttp.net")]);
     let read = |name| std::fs::read(profile.join(name)).unwrap();
     let leaf = CertificateDer::from_pem_slice(&read("fullchain.crt")).unwrap();
     let ca = CertificateDer::from_pem_slice(&std::fs::read(root.path().join("ca.crt")).unwrap())
@@ -358,9 +357,6 @@ fn replaces_valid_staple_before_network_initialization() {
     assert_eq!(replacement.identity().unwrap().ocsp(), staple);
     assert_eq!(alias.identity().unwrap().ocsp(), staple);
 }
-
-#[path = "../support/credentials.rs"]
-mod credentials;
 
 #[tokio::test]
 #[ignore = "requires OpenSSL and local UDP socket permission"]

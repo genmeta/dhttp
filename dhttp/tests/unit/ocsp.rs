@@ -85,7 +85,7 @@ fn renewal_uses_earliest_deadline_and_bounds() {
 #[tokio::test]
 async fn expiry_requires_a_current_staple_for_the_leaf() {
     let root = tempfile::tempdir().unwrap();
-    crate::test_credentials::generate(
+    crate::test_support::credentials::generate(
         root.path(),
         &[("alice", "alice.dhttp.net"), ("bob", "bob.dhttp.net")],
     );

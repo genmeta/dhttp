@@ -37,5 +37,5 @@ pub type BoxFuture<T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'static>>;
 
 #[cfg(test)]
-#[path = "../tests/support/credentials.rs"]
-mod test_credentials;
+#[path = "../tests/support/mod.rs"]
+mod test_support;
