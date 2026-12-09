@@ -334,6 +334,7 @@ struct InterfaceAddress {
     addr: SocketAddr,
 }
 
+#[cfg(any(test, target_os = "macos", target_os = "ios"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ipv6State {
     Usable,
@@ -346,20 +347,22 @@ fn interfaces(
     nic_names: Option<&HashSet<String>>,
 ) -> HashSet<InterfaceAddress> {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    let ipv6_state = {
+    let skipped_ipv6 = {
         use socket2::{Domain, Socket, Type};
 
         let flags_socket = std::cell::OnceCell::new();
-        move |name: &str, ip| {
-            let socket = flags_socket
-                .get_or_init(|| Socket::new(Domain::IPV6, Type::DGRAM, None).ok())
-                .as_ref()?;
-            ipv6_addr_state(socket, name, ip)
+        move |interface: &netwatcher::Interface| {
+            skipped_ipv6_addresses(interface, |name, ip| {
+                let socket = flags_socket
+                    .get_or_init(|| Socket::new(Domain::IPV6, Type::DGRAM, None).ok())
+                    .as_ref()?;
+                ipv6_addr_state(socket, name, ip)
+            })
         }
     };
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    let ipv6_state = |_: &str, _: Ipv6Addr| None;
-    select_interfaces(snapshot, nic_names, ipv6_state)
+    let skipped_ipv6 = |_: &netwatcher::Interface| HashSet::new();
+    select_interfaces(snapshot, nic_names, skipped_ipv6)
 }
 
 fn is_fake_ip_v4(ip: std::net::Ipv4Addr) -> bool {
@@ -371,7 +374,7 @@ fn is_fake_ip_v4(ip: std::net::Ipv4Addr) -> bool {
 fn select_interfaces(
     snapshot: &HashMap<u32, netwatcher::Interface>,
     nic_names: Option<&HashSet<String>>,
-    ipv6_state: impl Fn(&str, Ipv6Addr) -> Option<Ipv6State>,
+    skipped_ipv6: impl Fn(&netwatcher::Interface) -> HashSet<Ipv6Addr>,
 ) -> HashSet<InterfaceAddress> {
     let mut current = HashSet::new();
     for interface in snapshot.values() {
@@ -392,7 +395,7 @@ fn select_interfaces(
         if !selected {
             continue;
         }
-        let skip_v6 = skipped_ipv6_addresses(interface, &ipv6_state);
+        let skip_v6 = skipped_ipv6(interface);
         for record in &interface.ips {
             let ip = record.ip;
             let excluded = match ip {
@@ -425,6 +428,7 @@ fn select_interfaces(
     current
 }
 
+#[cfg(any(test, target_os = "macos", target_os = "ios"))]
 fn skipped_ipv6_addresses(
     interface: &netwatcher::Interface,
     ipv6_state: impl Fn(&str, Ipv6Addr) -> Option<Ipv6State>,

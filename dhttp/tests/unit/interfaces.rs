@@ -191,7 +191,7 @@ fn explicit_nic_names_replace_default_interface_selection() {
     let names = parse_nic_names(&format!(
         " ethernet, {virtual_nic}, , tun0, invalid, ethernet "
     ));
-    let selected = select_interfaces(&snapshot, Some(&names), |_, _| None);
+    let selected = select_interfaces(&snapshot, Some(&names), |_| HashSet::new());
     assert_eq!(
         selected
             .iter()
@@ -205,7 +205,7 @@ fn explicit_nic_names_replace_default_interface_selection() {
     );
     for value in ["", ", ,", "missing"] {
         let names = parse_nic_names(value);
-        assert!(select_interfaces(&snapshot, Some(&names), |_, _| None).is_empty());
+        assert!(select_interfaces(&snapshot, Some(&names), |_| HashSet::new()).is_empty());
     }
 }
 
@@ -522,16 +522,18 @@ fn temporary_and_unusable_ipv6_addresses_are_filtered_properly() {
     let stable: Ipv6Addr = stable.parse().unwrap();
     let unknown: Ipv6Addr = unknown.parse().unwrap();
     let deprecated: Ipv6Addr = deprecated.parse().unwrap();
-    let selected = select_interfaces(&snapshot.into(), None, |_, ip| {
-        if ip == unknown {
-            None
-        } else if ip == deprecated {
-            Some(Ipv6State::Unusable)
-        } else if ip == stable {
-            Some(Ipv6State::Usable)
-        } else {
-            Some(Ipv6State::Temporary)
-        }
+    let selected = select_interfaces(&snapshot.into(), None, |interface| {
+        skipped_ipv6_addresses(interface, |_, ip| {
+            if ip == unknown {
+                None
+            } else if ip == deprecated {
+                Some(Ipv6State::Unusable)
+            } else if ip == stable {
+                Some(Ipv6State::Usable)
+            } else {
+                Some(Ipv6State::Temporary)
+            }
+        })
     });
     assert_eq!(
         selected
