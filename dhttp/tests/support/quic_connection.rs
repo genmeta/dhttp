@@ -17,10 +17,7 @@ use qtransport::{
     terminate::ArcTerminator,
 };
 
-#[path = "credentials.rs"]
-mod credentials;
-#[path = "endpoint.rs"]
-mod endpoint;
+use super::{credentials, endpoint};
 
 fn key_material(odcid: ConnectionId) -> (ArcKeys, qtls::OneRttKeyMaterial) {
     let home = tempfile::tempdir().unwrap();

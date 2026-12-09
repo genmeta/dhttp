@@ -1,8 +1,6 @@
 use super::*;
 
-#[path = "../support/quic_connection.rs"]
-mod quic_connection;
-use quic_connection::connection;
+use crate::test_support::quic_connection::connection;
 
 #[test]
 fn quic_stream_resets_preserve_the_http3_error_code() {
