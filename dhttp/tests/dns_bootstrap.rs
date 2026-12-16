@@ -1,7 +1,6 @@
 //! Real H3 DNS bootstrap through an application-supplied global routing resolver.
 use std::{
     fmt, fs, io,
-    path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -11,13 +10,15 @@ use std::{
 
 use bytes::Bytes;
 use dhttp::resolve::{EndpointAddr, Family, Resolve, ResolveFuture, Source};
-use dhttp::{Body, DhttpNetwork, Endpoint, HandshakeSummary, RemoteAuthority, Scope};
+use dhttp::{Body, Endpoint, HandshakeSummary, RemoteAuthority, Scope};
 use futures::{FutureExt, StreamExt};
 use http_body_util::{BodyExt, Full};
-use qprotocol::{Dock, UdpSocket};
+use qprotocol::Dock;
 
 #[path = "support/credentials.rs"]
 mod credentials;
+#[path = "support/endpoint.rs"]
+mod support_endpoint;
 
 struct ApplicationResolver {
     client: Endpoint,
@@ -40,6 +41,15 @@ impl fmt::Display for ApplicationResolver {
     }
 }
 
+impl dhttp::resolve::Publish for ApplicationResolver {
+    fn publish<'a>(
+        &'a self,
+        _: &mut dyn Iterator<Item = dhttp::resolve::EndpointAddr>,
+    ) -> dhttp::resolve::PublishFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 impl Resolve for ApplicationResolver {
     fn lookup<'a>(
         &'a self,
@@ -48,10 +58,9 @@ impl Resolve for ApplicationResolver {
         family: Option<Family>,
     ) -> ResolveFuture<'a> {
         async move {
-            // The application routes bootstrap names before invoking its H3 DNS client.
-            if !hostname.ends_with(dhttp_home::DHTTP_SUFFIX) {
+            if !hostname.ends_with(dhttp_identity::name::DhttpName::SUFFIX) {
                 self.system_calls.fetch_add(1, Ordering::SeqCst);
-                return dhttp::resolve::SystemResolver
+                return dhttp::resolve::SystemDNS
                     .lookup(hostname, servname, family)
                     .await;
             }
@@ -83,8 +92,8 @@ impl Resolve for ApplicationResolver {
                 .to_bytes();
             let address = std::str::from_utf8(&body).unwrap().parse().unwrap();
             Ok(futures::stream::iter([(
-                Source::H3 {
-                    server: Arc::from(self.origin.authority().unwrap().as_str()),
+                Source::Doh {
+                    url: Arc::from(self.origin.to_string()),
                 },
                 EndpointAddr::direct(address),
             )])
@@ -92,24 +101,6 @@ impl Resolve for ApplicationResolver {
         }
         .boxed()
     }
-}
-
-fn endpoint(root: &Path, directory: &str, name: &str) -> Endpoint {
-    let ssl = root.join(directory).join("ssl");
-    let certs = fs::read(ssl.join("fullchain.crt")).unwrap();
-    let key = fs::read(ssl.join("privkey.pem")).unwrap();
-    let identity = qbase::endpoint::Endpoint::new(
-        name,
-        rustls_pemfile::certs(&mut certs.as_slice())
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap(),
-        rustls_pemfile::private_key(&mut key.as_slice())
-            .unwrap()
-            .unwrap(),
-        fs::read(ssl.join("stapling.ocsp")).unwrap(),
-    )
-    .unwrap();
-    Endpoint::new(identity)
 }
 
 #[tokio::test]
@@ -127,7 +118,7 @@ async fn global_resolver_bootstraps_h3_lookup_and_keeps_origin_ports() {
             ("server", "server.dhttp.net"),
         ],
     );
-    DhttpNetwork::init().await.unwrap();
+    dhttp::init().await.unwrap();
     let ca = fs::read(root.join("ca.crt")).unwrap();
     qtls::RootCerts::set(
         rustls_pemfile::certs(&mut ca.as_slice())
@@ -136,84 +127,66 @@ async fn global_resolver_bootstraps_h3_lookup_and_keeps_origin_ports() {
     )
     .unwrap();
 
-    // Distinct actual sockets expose lost ports and keep the test off public networks.
-    let sockets = (0..3)
+    let sockets: Vec<_> = (0..3)
         .map(|_| {
-            let socket = Arc::new(UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap());
-            Dock::global().add(socket.clone()).unwrap().unwrap();
-            socket
+            Dock::global()
+                .ephemeral_socket("127.0.0.1:0".parse().unwrap())
+                .unwrap()
         })
-        .collect::<Vec<_>>();
-    let addresses = sockets
+        .collect();
+    let addresses: Vec<_> = sockets
         .iter()
-        .map(|socket| socket.local_addr().unwrap())
-        .collect::<Vec<_>>();
-    let _sockets = scopeguard::guard(sockets, |sockets| {
-        for socket in sockets {
-            Dock::global().remove(&socket);
-        }
-    });
-    let origin = endpoint(&root, "origin", "localhost");
-    let server = endpoint(&root, "server", "server.dhttp.net");
-    let client = endpoint(&root, "client", "client.dhttp.net");
+        .map(|binding| binding.socket().address())
+        .collect();
+    let origin = Endpoint::from(support_endpoint::load_identity(
+        &root.join("origin"),
+        "localhost",
+    ));
+    let server = Endpoint::from(support_endpoint::load_identity(
+        &root.join("server"),
+        "server.dhttp.net",
+    ));
+    let client = Endpoint::from(support_endpoint::load_identity(
+        &root.join("client"),
+        "client.dhttp.net",
+    ));
     let peer = addresses[2].to_string();
-    let origin_listener = tokio::spawn(async move {
-        origin
-            .listen(
-                Scope::Loopback.into(),
-                tower::service_fn(move |request: http::Request<Body>| {
-                    let peer = peer.clone();
-                    async move {
-                        let handshake = request.extensions().get::<HandshakeSummary>().unwrap();
-                        assert_eq!(handshake.local.as_ref().unwrap().name(), "localhost");
-                        assert_eq!(
-                            handshake.remote.as_ref().unwrap().name(),
-                            "client.dhttp.net"
-                        );
-                        let body = if request.uri().path() == "/lookup" {
-                            peer
-                        } else {
-                            request.uri().to_string()
-                        };
-                        Ok::<_, dhttp::BoxError>(http::Response::new(Full::new(Bytes::from(body))))
-                    }
-                }),
-            )
-            .await
-            .unwrap()
-            .await
-    });
-    let _origin = scopeguard::guard(origin_listener, |task| task.abort());
-    let server_listener = tokio::spawn(async move {
-        server
-            .listen(
-                Scope::Loopback.into(),
-                tower::service_fn(|_: http::Request<Body>| async {
-                    Ok::<_, dhttp::BoxError>(http::Response::new(Full::new(Bytes::from_static(
-                        b"discovered",
-                    ))))
-                }),
-            )
-            .await
-            .unwrap()
-            .await
-    });
-    let _server = scopeguard::guard(server_listener, |task| task.abort());
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while qconn::ServerRegistry::global().get("localhost").is_none()
-            || qconn::ServerRegistry::global()
-                .get("server.dhttp.net")
-                .is_none()
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    let _origin_listener = origin
+        .listen(
+            Scope::Loopback.into(),
+            tower::service_fn(move |request: http::Request<Body>| {
+                let peer = peer.clone();
+                async move {
+                    let handshake = request.extensions().get::<HandshakeSummary>().unwrap();
+                    assert_eq!(handshake.local.as_ref().unwrap().name(), "localhost");
+                    assert_eq!(
+                        handshake.remote.as_ref().unwrap().name(),
+                        "client.dhttp.net"
+                    );
+                    let body = if request.uri().path() == "/lookup" {
+                        peer
+                    } else {
+                        request.uri().to_string()
+                    };
+                    Ok::<_, dhttp::BoxError>(http::Response::new(Full::new(Bytes::from(body))))
+                }
+            }),
+        )
+        .unwrap();
+    let _server_listener = server
+        .listen(
+            Scope::Loopback.into(),
+            tower::service_fn(|_: http::Request<Body>| async {
+                Ok::<_, dhttp::BoxError>(http::Response::new(Full::new(Bytes::from_static(
+                    b"discovered",
+                ))))
+            }),
+        )
+        .unwrap();
 
     let calls = Arc::new(AtomicUsize::new(0));
     let system_calls = Arc::new(AtomicUsize::new(0));
-    dhttp::resolve::Resolver::add(Arc::new(ApplicationResolver {
+    dhttp::resolve::NameService::add(Arc::new(ApplicationResolver {
         client: client.clone(),
         origin: format!("https://localhost:{}/lookup", addresses[0].port())
             .parse()
@@ -221,7 +194,7 @@ async fn global_resolver_bootstraps_h3_lookup_and_keeps_origin_ports() {
         calls: calls.clone(),
         system_calls: system_calls.clone(),
     }));
-    // The only injected resolver itself needs HTTP/3 to discover the target.
+
     let response = tokio::time::timeout(
         Duration::from_secs(10),
         client.get("https://server~/resource".parse().unwrap()),
@@ -266,14 +239,6 @@ async fn global_resolver_bootstraps_h3_lookup_and_keeps_origin_ports() {
             uri
         );
     }
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        1,
-        "ordinary origins use the injected resolver's system DNS branch"
-    );
-    assert_eq!(
-        system_calls.load(Ordering::SeqCst),
-        2,
-        "same origin reuses its connection; a different port needs a separate lookup"
-    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(system_calls.load(Ordering::SeqCst), 2);
 }

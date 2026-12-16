@@ -67,6 +67,10 @@ class Headers:
     def __init__(self, pairs: HeaderInput = None):
         self._pairs = normalize_headers(pairs)
 
+    @classmethod
+    def from_native(cls, fields):
+        return cls((name, header_text(value)) for name, value in fields)
+
     def __iter__(self):
         return iter(self._pairs)
 
@@ -74,10 +78,7 @@ class Headers:
         return len(self._pairs)
 
     def __contains__(self, name: object) -> bool:
-        if not isinstance(name, str):
-            return False
-        folded = name.lower()
-        return any(header.lower() == folded for header, _ in self._pairs)
+        return isinstance(name, str) and self.get(name) is not None
 
     def items(self) -> list[tuple[str, str]]:
         return list(self._pairs)
@@ -173,8 +174,6 @@ def native_sync(operation):
 async def native_call(awaitable):
     try:
         return await awaitable
-    except asyncio.CancelledError:
-        raise
     except Exception as error:
         raise DhttpError(error) from error
 
@@ -223,26 +222,17 @@ class StreamContent:
         return b"".join([chunk async for chunk in self])
 
 
-class ClientResponse:
-    def __init__(self, native, *, method, url, release=None):
-        self._native = native
-        self._release = release
-        self.status = native.status
-        self.headers = Headers((name, value.decode(HEADER_ENCODING)) for name, value in native.headers)
+class ReceivedMessage:
+    def __init__(self, native):
+        self._native = native.body
+        self.headers = Headers.from_native(native.headers)
         self.remote_authority = native_sync(native.authority)
-        self.method = method
-        self.url = url
-        self.content = StreamContent(native, self.release)
-        self._body = None
-        self.ok = 200 <= self.status < 400
 
     def authority(self):
         return self.remote_authority
 
     async def read(self):
-        if self._body is None:
-            self._body = await self.content.read()
-        return self._body
+        return await self.content.read()
 
     async def text(self, encoding="utf-8"):
         return (await self.read()).decode(encoding)
@@ -251,8 +241,24 @@ class ClientResponse:
         return _json.loads(await self.text())
 
     async def trailers(self):
-        fields = await native_call(self._native.trailers())
-        return Headers((name, value.decode(HEADER_ENCODING)) for name, value in fields)
+        return Headers.from_native(await native_call(self._native.trailers()))
+
+
+class ClientResponse(ReceivedMessage):
+    def __init__(self, native, *, method, url, release=None):
+        super().__init__(native)
+        self._release = release
+        self.status = native.status
+        self.method = method
+        self.url = url
+        self.content = StreamContent(self._native, self.release)
+        self._body = None
+        self.ok = 200 <= self.status < 400
+
+    async def read(self):
+        if self._body is None:
+            self._body = await super().read()
+        return self._body
 
     async def release(self):
         self._native.cancel()

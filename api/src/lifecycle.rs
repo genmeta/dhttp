@@ -65,6 +65,14 @@ impl OperationState {
         })
     }
 
+    /// Dropping a partially polled read or write cancels that stream.
+    pub async fn run_io<T>(&self, future: impl Future<Output = Result<T>>) -> Result<T> {
+        let guard = scopeguard::guard(self, |state| state.fail(Error::cancelled()));
+        let result = self.run(future).await;
+        scopeguard::ScopeGuard::into_inner(guard);
+        result
+    }
+
     pub async fn run<T>(&self, future: impl Future<Output = Result<T>>) -> Result<T> {
         tokio::select! {
             biased;

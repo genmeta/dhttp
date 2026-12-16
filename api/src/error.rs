@@ -85,7 +85,7 @@ impl std::error::Error for Error {
 impl From<dhttp::Error> for Error {
     fn from(cause: dhttp::Error) -> Self {
         use dhttp::Error as Core;
-        if let Core::Io { source } = &cause
+        if let Core::Io(source) = &cause
             && let Some(error) = source
                 .get_ref()
                 .and_then(|cause| cause.downcast_ref::<Self>())
@@ -93,21 +93,16 @@ impl From<dhttp::Error> for Error {
             return error.clone();
         }
         let code = match &cause {
-            Core::InvalidName { .. } | Core::InvalidRequest { .. } | Core::InvalidUri { .. } => {
-                ErrorCode::InvalidArgument
-            }
+            Core::InvalidRequest(_) => ErrorCode::InvalidArgument,
             Core::RemoteIdentityChanged => ErrorCode::RemoteIdentityChanged,
-            Core::AlreadyListening | Core::NameInUse { .. } => ErrorCode::AlreadyListening,
-            Core::HomeUnavailable { .. }
-            | Core::Home { .. }
-            | Core::Credentials { .. }
-            | Core::TlsConfig { .. } => ErrorCode::Identity,
-            Core::NetworkNotInitialized | Core::Quic { .. } => ErrorCode::Network,
-            Core::Http3 { .. } => ErrorCode::Protocol,
-            Core::Io { .. } => ErrorCode::Io,
+            Core::AlreadyListening(_) => ErrorCode::AlreadyListening,
+            Core::Tls(_) => ErrorCode::Identity,
+            Core::NetworkNotInitialized | Core::Quic(_) => ErrorCode::Network,
+            Core::Http3(_) => ErrorCode::Protocol,
+            Core::Io(_) => ErrorCode::Io,
         };
         let protocol_code = match &cause {
-            Core::Http3 { source } => Some(source.code.as_u64()),
+            Core::Http3(source) => Some(source.code.as_u64()),
             _ => None,
         };
         Self {

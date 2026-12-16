@@ -3,7 +3,7 @@ use std::error::Error as _;
 
 #[test]
 fn protocol_errors_retain_their_code_across_body_and_io_boundaries() {
-    let h3 = h3x::ErrorCode::MessageError.stream("invalid DATA");
+    let h3 = dhttp::Http3ErrorCode::MessageError.stream("invalid DATA");
     let direct = Error::from(dhttp::Error::from(h3.clone()));
     let boxed: dhttp::BoxError = Box::new(h3.clone());
     let boxed = Error::from(boxed);
@@ -13,7 +13,7 @@ fn protocol_errors_retain_their_code_across_body_and_io_boundaries() {
         assert_eq!(error.code, ErrorCode::Protocol);
         assert_eq!(
             error.protocol_code,
-            Some(h3x::ErrorCode::MessageError.as_u64())
+            Some(dhttp::Http3ErrorCode::MessageError.as_u64())
         );
         assert!(error.source().is_some());
     }

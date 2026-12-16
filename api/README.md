@@ -167,7 +167,7 @@ extensions 中的核心 HandshakeSummary / RemoteAuthority；请求 header 和 U
   同名服务登记沿用核心规则，只允许一个 listener。
 - Drop 只触发补充清理；适配器必须将语言侧显式 close/cancel 转换为这些原生操作。
 - reload 成功才替换当前 Client 及其克隆的 Endpoint；失败保留原凭据。
-  显式 profile 使用绝对路径重读，不修改 DHTTP_HOME。reload 不自动获取 OCSP；
+  显式 profile 使用绝对路径重读。reload 不自动获取 OCSP；
   证书链或私钥轮换需重启，既有连接继续沿用其握手身份。
 - 此阶段仍沿用核心按名称更新 TLS 登记的 reload 语义；语言适配需要保留同名登记的唯一所有权。
 
