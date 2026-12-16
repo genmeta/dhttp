@@ -1,13 +1,61 @@
-/// In-memory credentials for tests that do not perform a TLS handshake.
-pub fn named(name: &str) -> crate::Endpoint {
-    let name = dhttp_home::normalize_name(name).unwrap();
-    let generated = rcgen::generate_simple_self_signed(vec![name.clone()]).unwrap();
-    let identity = qbase::endpoint::Endpoint::new(
-        &name,
-        vec![generated.cert.der().clone()],
-        qtls::PrivateKeyDer::Pkcs8(generated.signing_key.serialize_der().into()),
-        b"test-ocsp".to_vec(),
-    )
-    .unwrap();
-    crate::Endpoint::new(identity)
+use std::{fs, path::Path, process::Command, sync::Arc};
+
+use qtls::{CertificateDer, PemObject, PrivateKeyDer};
+
+/// Load an identity directory (`ssl/{fullchain.crt,privkey.pem,stapling.ocsp}`) for tests.
+#[allow(dead_code)]
+pub fn load_identity(path: &Path, name: &str) -> Arc<qbase::endpoint::Endpoint> {
+    let ssl = path.join("ssl");
+    let cert = fs::read(ssl.join("fullchain.crt")).unwrap();
+    let chain = CertificateDer::pem_slice_iter(&cert)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = fs::read(ssl.join("privkey.pem")).unwrap();
+    let key = PrivateKeyDer::from_pem_slice(&key).unwrap();
+    let ocsp = fs::read(ssl.join("stapling.ocsp")).unwrap();
+    qbase::endpoint::Endpoint::new(name, chain, key, ocsp).unwrap()
+}
+
+/// Generate a self-signed in-memory identity for tests without TLS handshakes.
+#[allow(dead_code)]
+pub fn self_signed(name: &str) -> Arc<qbase::endpoint::Endpoint> {
+    let dir = tempfile::Builder::new()
+        .prefix("dhttp-self-signed-")
+        .tempdir()
+        .unwrap();
+    let key_path = dir.path().join("key.pem");
+    let cert_path = dir.path().join("cert.pem");
+    let executable = std::env::var_os("DHTTP_TEST_OPENSSL").unwrap_or_else(|| "openssl".into());
+    let output = Command::new(executable)
+        .args([
+            "req",
+            "-x509",
+            "-sha256",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            key_path.to_str().unwrap(),
+            "-out",
+            cert_path.to_str().unwrap(),
+            "-days",
+            "1",
+            "-subj",
+            &format!("/CN={name}"),
+        ])
+        .output()
+        .expect("tests require OpenSSL");
+    assert!(
+        output.status.success(),
+        "openssl req failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cert = fs::read(&cert_path).unwrap();
+    let chain = CertificateDer::pem_slice_iter(&cert)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = PrivateKeyDer::from_pem_slice(&fs::read(&key_path).unwrap()).unwrap();
+    qbase::endpoint::Endpoint::new(name, chain, key, b"test-ocsp".to_vec()).unwrap()
 }

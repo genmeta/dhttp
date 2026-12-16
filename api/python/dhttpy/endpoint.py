@@ -6,7 +6,7 @@ import json as _json
 from typing import Any
 from . import _native
 from .authority import LocalAuthority
-from .response import ClientResponse, DhttpError, Headers, Response, StreamContent, header_fields, native_call, native_sync, normalize_headers
+from .response import ClientResponse, DhttpError, Headers, Response, ReceivedMessage, StreamContent, header_fields, native_call, native_sync, normalize_headers
 
 async def init(*, peers=None, root_certificates=None):
     pairs = list(peers.items()) if hasattr(peers, 'items') else list(peers or ())
@@ -14,6 +14,9 @@ async def init(*, peers=None, root_certificates=None):
 
 def addresses():
     return _native.addresses()
+
+def _wire_headers(headers):
+    return [(name.decode('ascii'), value) for name, value in header_fields(headers)]
 
 async def _body_chunks(body):
     # Reused from the previous wrapper: accept finite content or byte iterators.
@@ -30,6 +33,16 @@ async def _body_chunks(body):
         for chunk in body:
             yield bytes(chunk)
 
+def _track(tasks, awaitable):
+    task = asyncio.create_task(awaitable)
+    tasks.add(task)
+    def complete(task):
+        tasks.discard(task)
+        if not task.cancelled():
+            task.exception()
+    task.add_done_callback(complete)
+    return task
+
 async def _pump(body, writer, trailers):
     async def writing():
         try:
@@ -38,7 +51,7 @@ async def _pump(body, writer, trailers):
             end = trailers() if callable(trailers) else trailers
             if inspect.isawaitable(end):
                 end = await end
-            await native_call(writer.finish([(name.decode('ascii'), value) for name, value in header_fields(end)]))
+            await native_call(writer.finish(_wire_headers(end)))
         except BaseException as error:
             writer.fail(str(error))
             raise
@@ -70,20 +83,14 @@ class _RequestContext:
     async def __aexit__(self, *_):
         await self._response.release()
 
-class ServerRequest:
+class ServerRequest(ReceivedMessage):
     def __init__(self, native):
-        self._native = native
+        super().__init__(native)
         self.method = native.method
         self.url = native.url
-        self.headers = Headers((name, value.decode('latin-1')) for name, value in native.headers)
-        self.remote_authority = native_sync(native.authority)
         self.local_authority = LocalAuthority(native_sync(native.local_authority), native)
-        self.content = StreamContent(native)
-    def authority(self): return self.remote_authority
-    async def read(self): return await self.content.read()
-    async def text(self, encoding='utf-8'): return (await self.read()).decode(encoding)
-    async def json(self): return _json.loads(await self.text())
-    async def trailers(self): return Headers((name, value.decode('latin-1')) for name, value in await native_call(self._native.trailers()))
+        self.content = StreamContent(self._native)
+
     async def release(self): self._native.cancel()
 
 class Listener:
@@ -131,17 +138,12 @@ class Endpoint:
         if json is not None:
             data = _json.dumps(json).encode()
             if not any(name.lower() == 'content-type' for name, _ in headers): headers.append(('content-type', 'application/json'))
-        fields = [(name.decode('ascii'), value) for name, value in header_fields(headers)]
-        end = [] if data is not None else [(name.decode('ascii'), value) for name, value in header_fields(trailers)]
+        fields = _wire_headers(headers)
+        end = [] if data is not None else _wire_headers(trailers)
         exchange = await native_call(self._native.start(method, url, fields, data is not None, None if timeout is None else round(timeout * 1000), owner_hash, end))
         uploading = None
         if data is not None:
-            uploading = asyncio.create_task(_pump(data, exchange, trailers))
-            self._pumps.add(uploading)
-            def complete(task):
-                self._pumps.discard(task)
-                if not task.cancelled(): task.exception()
-            uploading.add_done_callback(complete)
+            uploading = _track(self._pumps, _pump(data, exchange.upload, trailers))
         async def release():
             exchange.cancel()
             if uploading:
@@ -163,17 +165,12 @@ class Endpoint:
                 response = handler(request)
                 if inspect.isawaitable(response): response = await response
                 if not isinstance(response, Response): raise TypeError('handler must return a Response')
-                fields = [(name.decode('ascii'), value) for name, value in header_fields(response.headers)]
+                fields = _wire_headers(response.headers)
                 writer = native.respond(response.status, fields)
                 async def sending():
                     try: await _pump(response.body, writer, response.trailers)
-                    finally: native.cancel()
-                task = asyncio.create_task(sending())
-                tasks.add(task)
-                def complete(task):
-                    tasks.discard(task)
-                    if not task.cancelled(): task.exception()
-                task.add_done_callback(complete)
+                    finally: request._native.cancel()
+                _track(tasks, sending())
             finally:
                 handlers.discard(current)
         native = await native_call(self._native.listen(list(scopes), callback))

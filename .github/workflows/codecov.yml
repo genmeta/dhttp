@@ -35,7 +35,7 @@ jobs:
           cargo llvm-cov clean --workspace
           cargo test --locked --all-features --workspace -- --test-threads=1
           export DHTTP_TEST_OPENSSL="$(command -v openssl)"
-          cargo test --locked -p dhttp-api --test quic_roundtrip -- --include-ignored --test-threads=1
+          cargo test --locked --all-features --workspace -- --ignored --test-threads=1
           export DHTTP_TEST_PROFILE_ROOT="$RUNNER_TEMP/sdk-fixtures"
           cargo run --locked -p dhttp-api --example sdk_credentials -- "$DHTTP_TEST_PROFILE_ROOT"
           npm --prefix api run build
@@ -43,6 +43,7 @@ jobs:
           # Preserve the N-API coverage object before the PyO3 build replaces it.
           native_target="$(cargo metadata --locked --no-deps --format-version 1 | python -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
           native_hash="$(sha256sum "$native_target/debug/libdhttp_api.so" | cut -d ' ' -f1)"
+          mkdir -p "$native_target/debug/deps"
           cp "$native_target/debug/libdhttp_api.so" "$native_target/debug/deps/libdhttp_api-$native_hash.so"
           maturin develop --locked --manifest-path api/Cargo.toml
           python -m unittest discover -s api/tests -p test_python_sdk.py -v

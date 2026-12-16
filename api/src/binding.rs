@@ -10,22 +10,22 @@ use std::{
 };
 use tokio::sync::oneshot;
 
-pub type Fields = Vec<(String, Vec<u8>)>;
+pub type Fields<B = Vec<u8>> = Vec<(String, B)>;
 
-pub fn headers(fields: Fields) -> Result<HeaderMap> {
+pub fn headers(fields: Fields<impl AsRef<[u8]>>) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
     for (name, value) in fields {
         let name = http::HeaderName::from_bytes(name.as_bytes()).map_err(invalid)?;
-        let value = http::HeaderValue::from_bytes(&value).map_err(invalid)?;
+        let value = http::HeaderValue::from_bytes(value.as_ref()).map_err(invalid)?;
         headers.append(name, value);
     }
     Ok(headers)
 }
 
-pub fn fields(headers: &HeaderMap) -> Fields {
+pub fn fields<B: From<Vec<u8>>>(headers: &HeaderMap) -> Fields<B> {
     headers
         .iter()
-        .map(|(name, value)| (name.to_string(), value.as_bytes().to_vec()))
+        .map(|(name, value)| (name.to_string(), value.as_bytes().to_vec().into()))
         .collect()
 }
 
@@ -34,27 +34,28 @@ pub fn invalid(error: impl std::fmt::Display) -> Error {
 }
 
 pub struct Exchange {
-    pub response: tokio::sync::Mutex<Option<ResponseFuture>>,
-    pub upload: Option<UploadWriter>,
+    response: Mutex<Option<ResponseFuture>>,
+    upload: Option<Arc<UploadWriter>>,
     pub cancellation: Cancellation,
 }
 
 impl Exchange {
     // Positional values are the language boundary; HTTP stays in std Request.
     #[allow(clippy::too_many_arguments)]
-    pub async fn start(
+    pub async fn start<B: AsRef<[u8]>>(
         client: &Client,
         method: String,
         uri: String,
-        fields: Fields,
+        fields: Fields<B>,
         has_body: bool,
         timeout_ms: Option<u32>,
         owner_hash: Option<String>,
-        trailers: Fields,
+        trailers: Fields<B>,
     ) -> Result<Self> {
+        init(Vec::new(), None).await?;
         let (upload, body) = if has_body {
             let (writer, body) = crate::upload_channel();
-            (Some(writer), Some(body))
+            (Some(Arc::new(writer)), Some(body))
         } else {
             (None, None)
         };
@@ -64,7 +65,7 @@ impl Exchange {
             .body(body)
             .map_err(invalid)?;
         *request.headers_mut() = headers(fields)?;
-        let end = h3x::Trailers::default();
+        let end = dhttp::Trailers::default();
         for (name, value) in headers(trailers)?.iter() {
             end.append(name.clone(), value.clone());
         }
@@ -76,7 +77,7 @@ impl Exchange {
                     timeout: timeout_ms.map(|millis| Duration::from_millis(millis.into())),
                     expected_remote_owner_hash: owner_hash
                         .as_deref()
-                        .map(dhttp_home::certificate::OwnerHash::try_from)
+                        .map(dhttp::OwnerHash::try_from)
                         .transpose()
                         .map_err(invalid)?,
                 },
@@ -84,32 +85,84 @@ impl Exchange {
             .await?;
         let cancellation = response.cancellation();
         Ok(Self {
-            response: tokio::sync::Mutex::new(Some(response)),
+            response: Mutex::new(Some(response)),
             upload,
             cancellation,
         })
     }
-    pub async fn response(&self) -> Result<crate::ClientResponse> {
+    pub async fn response(&self) -> Result<http::Response<Arc<crate::BodyReader>>> {
         let future = self
             .response
             .lock()
-            .await
+            .unwrap()
             .take()
             .ok_or_else(|| Error::new(ErrorCode::Closed, "response already taken"))?;
-        future.await
+        Ok(future.await?.map(Arc::new))
     }
-    pub fn writer(&self) -> Result<&UploadWriter> {
+    pub fn writer(&self) -> Result<Arc<UploadWriter>> {
         self.upload
-            .as_ref()
+            .clone()
             .ok_or_else(|| invalid("request has no upload body"))
     }
 }
 
+pub async fn listen<F, Fut>(
+    client: &Client,
+    names: Vec<String>,
+    dispatch: F,
+) -> Result<crate::Listener>
+where
+    F: Fn(Arc<Incoming>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+{
+    init(Vec::new(), None).await?;
+    client
+        .listen(scopes(names)?, move |request| {
+            let (incoming, response) = Incoming::new(request);
+            let handled = dispatch(Arc::new(incoming));
+            async move {
+                handled.await?;
+                response.await.map_err(|_| {
+                    Error::new(ErrorCode::Producer, "handler did not return a response")
+                })
+            }
+        })
+        .await
+}
+
+pub async fn local_authority(client: &Client) -> Result<Option<Authority>> {
+    client
+        .local_authority()
+        .await?
+        .as_ref()
+        .map(Authority::local)
+        .transpose()
+}
+
+pub fn response_authority(
+    response: &http::Response<Arc<crate::BodyReader>>,
+) -> Result<Option<Authority>> {
+    response
+        .extensions()
+        .get::<dhttp::RemoteAuthority>()
+        .map(Authority::remote)
+        .transpose()
+}
+
 pub struct Incoming {
-    pub request: ServerRequest,
-    pub response: Mutex<Option<oneshot::Sender<ServerResponse>>>,
+    pub request: http::Request<Arc<crate::BodyReader>>,
+    response: Mutex<Option<oneshot::Sender<ServerResponse>>>,
 }
 impl Incoming {
+    pub fn remote_authority(&self) -> Result<Option<Authority>> {
+        self.request
+            .extensions()
+            .get::<dhttp::HandshakeSummary>()
+            .and_then(|h| h.remote.as_ref())
+            .map(Authority::remote)
+            .transpose()
+    }
+
     pub fn local_authority(&self) -> Result<&dhttp::LocalAuthority> {
         self.request
             .extensions()
@@ -121,13 +174,13 @@ impl Incoming {
         let (send, receive) = oneshot::channel();
         (
             Self {
-                request,
+                request: request.map(Arc::new),
                 response: Mutex::new(Some(send)),
             },
             receive,
         )
     }
-    pub fn respond(&self, status: u16, fields: Fields) -> Result<UploadWriter> {
+    pub fn respond(&self, status: u16, fields: Fields<impl AsRef<[u8]>>) -> Result<UploadWriter> {
         use http_body_util::BodyExt;
         let status = http::StatusCode::from_u16(status).map_err(invalid)?;
         if status.is_informational() {
@@ -152,6 +205,10 @@ impl Incoming {
     }
 }
 
+#[cfg_attr(
+    feature = "pyo3",
+    ::pyo3::pyclass(frozen, get_all, skip_from_py_object)
+)]
 #[derive(Clone)]
 pub struct Authority {
     pub name: String,
@@ -167,9 +224,9 @@ impl Authority {
         public_key: &[u8],
     ) -> Result<Self> {
         let identifier =
-            dhttp_home::certificate::extract_dhttp_subject_key_identifier(certificates)
+            dhttp_identity::identity::extract_dhttp_subject_key_identifier(certificates)
                 .map_err(|error| Error::new(ErrorCode::Identity, error.to_string()))?;
-        let ski = dhttp_home::certificate::extract_subject_key_identifier(certificates)
+        let ski = dhttp_identity::identity::extract_subject_key_identifier(certificates)
             .map_err(invalid)?
             .unwrap_or_default()
             .to_vec();
@@ -218,7 +275,7 @@ pub fn scopes(names: Vec<String>) -> Result<dhttp::Scopes> {
 }
 
 static PEERS: std::sync::LazyLock<
-    Arc<std::sync::RwLock<std::collections::HashMap<String, dhttp::resolve::EndpointAddr>>>,
+    std::sync::RwLock<std::collections::HashMap<String, dhttp::resolve::EndpointAddr>>,
 > = std::sync::LazyLock::new(Default::default);
 
 #[derive(Debug)]
@@ -226,6 +283,14 @@ struct PeerResolver;
 impl std::fmt::Display for PeerResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("SDK explicit peers")
+    }
+}
+impl dhttp::resolve::Publish for PeerResolver {
+    fn publish<'a>(
+        &'a self,
+        _: &mut dyn Iterator<Item = dhttp::resolve::EndpointAddr>,
+    ) -> dhttp::resolve::PublishFuture<'a> {
+        Box::pin(async { Ok(()) })
     }
 }
 impl dhttp::resolve::Resolve for PeerResolver {
@@ -254,7 +319,7 @@ pub async fn init(peers: Vec<(String, String)>, roots: Option<Vec<u8>>) -> Resul
         .into_iter()
         .map(|(name, address)| {
             Ok((
-                dhttp_home::normalize_name(&name).ok_or_else(|| invalid("invalid peer name"))?,
+                dhttp::normalize_name(&name).ok_or_else(|| invalid("invalid peer name"))?,
                 dhttp::resolve::EndpointAddr::direct(address.parse().map_err(invalid)?),
             ))
         })
@@ -279,18 +344,31 @@ pub async fn init(peers: Vec<(String, String)>, roots: Option<Vec<u8>>) -> Resul
         }
     }
     INSTALLED.call_once(|| {
-        dhttp::resolve::Resolver::add(Arc::new(dhttp::resolve::SystemResolver));
-        dhttp::resolve::Resolver::add(Arc::new(PeerResolver));
+        dhttp::resolve::NameService::add(Arc::new(dhttp::resolve::SystemDNS));
+        dhttp::resolve::NameService::add(Arc::new(PeerResolver));
     });
     PEERS.write().unwrap().extend(peers);
     Ok(())
 }
 
 pub fn addresses() -> Vec<String> {
-    dhttp::AddressBook::global()
-        .inner_bindings()
+    let mut addresses: Vec<_> = dhttp::active_bindings()
+        .unwrap_or_default()
         .into_iter()
-        .map(|(address, _)| address.to_string())
+        .map(|binding| binding.address)
+        .filter(|address| {
+            matches!(
+                dhttp::resolve::EndpointAddr::direct(*address).scope(),
+                Some(dhttp::Scope::Internal | dhttp::Scope::Loopback)
+            )
+        })
+        .collect();
+    // Prefer LAN addresses for other devices; loopback still serves an offline host.
+    addresses.sort_unstable_by_key(|address| (address.ip().is_loopback(), *address));
+    addresses.dedup();
+    addresses
+        .into_iter()
+        .map(|address| address.to_string())
         .collect()
 }
 
@@ -319,5 +397,6 @@ pub fn sign_authority(authority: &dhttp::LocalAuthority, data: &[u8]) -> Result<
 }
 
 pub fn verify(public_key: Vec<u8>, data: Vec<u8>, signature: Vec<u8>) -> Result<bool> {
-    dhttp_home::certificate::verify_signature(&public_key, &data, &signature).map_err(invalid)
+    dhttp_identity::identity::verify_signature(public_key.into(), &data, &signature)
+        .map_err(invalid)
 }

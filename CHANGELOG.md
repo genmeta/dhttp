@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.8.0] - 2026-12-10
+
+### Changed
+
+- Use the DQUIC 0.9.2 transport family and H3X 0.8.1 shared dial results.
+- Expose identity home and OCSP support through the optional `home` feature.
+- Refresh configured interface bindings without dropping unrelated listeners.
+
+### Fixed
+
+- Serve legacy peers on reverse streams when the local listener authorizes the
+  connection paths and preserve typed errors shared across waiters.
+
 ## [0.7.1] - 2026-10-14
 
 ### Fixed
