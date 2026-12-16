@@ -51,7 +51,7 @@ qrecovery.workspace = true
 qtls.workspace = true
 qtransport.workspace = true
 scopeguard = { version = "1", optional = true }
-sha1 = { version = "0.10", optional = true }
+sha1 = { version = "0.11", optional = true }
 tempfile = { version = "3", optional = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "rt", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
