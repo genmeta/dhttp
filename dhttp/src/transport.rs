@@ -1,20 +1,42 @@
-//! Adapter between an established qconn connection and h3x stream I/O.
+//! Adapter between qconn connections and h3x streams.
 
 use std::{
     io,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use bytes::Bytes;
 use h3x::{ErrorCode, Role, Transport, TransportError};
+use qbase::{param::ParameterId, role::Role as QuicRole};
 use qrecovery::{recv::StopSending, send::CancelStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+/// Permit long-running handlers without application heartbeats.
+pub(crate) const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+pub(crate) fn configure_quic(
+    mut endpoint: qconn::QuicEndpoint,
+    allow_reverse_streams: bool,
+) -> crate::Result<qconn::QuicEndpoint> {
+    for role in [QuicRole::Client, QuicRole::Server] {
+        endpoint
+            .set_parameters(role, ParameterId::MaxIdleTimeout, CONNECTION_IDLE_TIMEOUT)
+            .map_err(io::Error::other)?;
+    }
+    if !allow_reverse_streams {
+        endpoint
+            .set_parameters(QuicRole::Client, ParameterId::InitialMaxStreamsBidi, 0u32)
+            .map_err(io::Error::other)?;
+    }
+    Ok(endpoint)
+}
+
 #[derive(Clone)]
 pub(crate) struct QuicTransport {
-    pub(crate) connection: Arc<qconn::ArcConnection>,
+    pub(crate) connection: qconn::ArcConnection,
     pub(crate) handshake: Arc<qtls::HandshakeSummary>,
     pub(crate) role: Role,
 }
@@ -29,8 +51,12 @@ impl QuicTransport {
         remote: Option<qtls::RemoteAuthority>,
         role: Role,
     ) -> crate::Result<Self> {
-        let connection = Arc::new(connection);
-        if connection.alpn() != b"h3" {
+        if connection.alpn() != h3x::ALPN {
+            connection.close(
+                qbase::varint::VarInt::try_from(ErrorCode::GeneralProtocolError.as_u64())
+                    .expect("HTTP/3 error codes fit in a QUIC varint"),
+                "negotiated ALPN is not h3",
+            );
             return Err(
                 io::Error::new(io::ErrorKind::InvalidData, "negotiated ALPN is not h3").into(),
             );
@@ -93,20 +119,8 @@ impl Transport for QuicTransport {
     fn close(&self, reason: String, code: u64) -> h3x::Result<()> {
         let code = qbase::varint::VarInt::try_from(code)
             .map_err(|error| ErrorCode::InternalError.connection(error.to_string()))?;
-        (*self.connection).clone().close(code, &reason);
+        self.connection.clone().close(code, &reason);
         Ok(())
-    }
-}
-
-impl TransportError for RecvStream {
-    fn map_error(error: io::Error) -> h3x::Error {
-        map_stream_error(error)
-    }
-}
-
-impl TransportError for SendStream {
-    fn map_error(error: io::Error) -> h3x::Error {
-        map_stream_error(error)
     }
 }
 
@@ -119,6 +133,18 @@ fn map_stream_error(error: io::Error) -> h3x::Error {
         return code.stream(error.to_string());
     }
     h3x::Error::from_stream_io(error)
+}
+
+impl TransportError for RecvStream {
+    fn map_error(error: io::Error) -> h3x::Error {
+        map_stream_error(error)
+    }
+}
+
+impl TransportError for SendStream {
+    fn map_error(error: io::Error) -> h3x::Error {
+        map_stream_error(error)
+    }
 }
 
 impl AsyncRead for RecvStream {
@@ -162,98 +188,5 @@ impl CancelStream for SendStream {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use qbase::{
-        ArcReceiving,
-        param::{
-            ArcParameters,
-            handy::{client_parameters, server_parameters},
-        },
-        sid::handy::DemandConcurrency,
-    };
-
-    #[test]
-    fn quic_stream_resets_preserve_the_http3_error_code() {
-        for code in [
-            ErrorCode::NoError,
-            ErrorCode::RequestRejected,
-            ErrorCode::RequestCancelled,
-        ] {
-            let reset = qtransport::StreamError::Reset(qbase::frame::ResetStreamError::new(
-                qbase::varint::VarInt::try_from(code.as_u64()).unwrap(),
-                0u32.into(),
-            ));
-            for error in [
-                RecvStream::map_error(reset.clone().into()),
-                SendStream::map_error(reset.clone().into()),
-            ] {
-                assert!(matches!(error, h3x::Error::Stream(_)));
-                assert_eq!(error.code, code);
-            }
-        }
-        let existing = ErrorCode::GeneralProtocolError.connection("connection failed");
-        assert_eq!(RecvStream::map_error(existing.clone().into()), existing);
-        assert_eq!(SendStream::map_error(existing.clone().into()), existing);
-        let unknown = qtransport::StreamError::Reset(qbase::frame::ResetStreamError::new(
-            0xffffu32.into(),
-            0u32.into(),
-        ));
-        assert_eq!(
-            SendStream::map_error(unknown.into()).code,
-            ErrorCode::InternalError
-        );
-    }
-
-    fn connection(alpn: &'static [u8]) -> (qconn::ArcConnection, ArcReceiving<qconn::CloseReason>) {
-        let parameters = ArcParameters::new(
-            qbase::role::Role::Client,
-            Arc::new(client_parameters()),
-            Arc::new(server_parameters()),
-        );
-        let streams = qconn::DataStreams::new(
-            parameters,
-            Box::new(DemandConcurrency),
-            qconn::ArcReliableFrames::with_capacity(0),
-            None,
-        );
-        let close = ArcReceiving::default();
-        (
-            qconn::ArcConnection::new(Bytes::from_static(alpn), streams, close.clone()),
-            close,
-        )
-    }
-
-    #[tokio::test]
-    async fn invalid_alpn_releases_the_connection_and_notifies_its_driver() {
-        for alpn in [b"".as_slice(), b"h2", b"h3-29"] {
-            let (connection, close) = connection(alpn);
-            let result = QuicTransport::new(connection, None, None, Role::Client);
-            assert!(
-                matches!(result, Err(crate::Error::Io { source }) if source.kind() == io::ErrorKind::InvalidData)
-            );
-            let reason = tokio::time::timeout(std::time::Duration::from_secs(1), close)
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            assert!(matches!(reason, qconn::CloseReason::App(_)));
-        }
-    }
-
-    #[tokio::test]
-    async fn h3_transport_keeps_the_negotiated_protocol_and_role() {
-        for role in [Role::Client, Role::Server] {
-            let (connection, mut close) = connection(b"h3");
-            let transport = QuicTransport::new(connection, None, None, role).unwrap();
-            assert_eq!(transport.role(), role);
-            assert_eq!(transport.handshake.alpn.as_deref(), Some(b"h3".as_slice()));
-            assert!(futures::poll!(&mut close).is_pending());
-            drop(transport);
-            assert!(matches!(
-                close.await.unwrap().unwrap(),
-                qconn::CloseReason::App(_)
-            ));
-        }
-    }
-}
+#[path = "../tests/unit/transport.rs"]
+mod tests;

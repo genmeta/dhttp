@@ -16,6 +16,10 @@ fn openssl(root: &Path, args: &[&str]) {
 
 // Generate fresh certificates and signed OCSP responses. Production verification stays enabled.
 pub fn generate(root: &Path, names: &[(&str, &str)]) {
+    generate_with_ocsp_responder(root, names, None);
+}
+
+pub fn generate_with_ocsp_responder(root: &Path, names: &[(&str, &str)], responder: Option<&str>) {
     fs::create_dir_all(root).unwrap();
     openssl(
         root,
@@ -72,9 +76,18 @@ pub fn generate(root: &Path, names: &[(&str, &str)]) {
                 &subject,
             ],
         );
-        fs::write(root.join("leaf.ext"), format!(
-            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=DNS:{hostname}\n"
-        )).unwrap();
+        let mut extensions = format!(
+            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=DNS:{hostname}\nsubjectKeyIdentifier={}\n",
+            format!("0:0:{:064x}", index + 1)
+                .bytes()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<Vec<_>>()
+                .join(":")
+        );
+        if let Some(responder) = responder {
+            extensions.push_str(&format!("authorityInfoAccess=OCSP;URI:{responder}\n"));
+        }
+        fs::write(root.join("leaf.ext"), extensions).unwrap();
         openssl(
             root,
             &[
@@ -156,7 +169,7 @@ pub fn generate(root: &Path, names: &[(&str, &str)]) {
                 "-cert",
                 &cert,
                 "-respout",
-                &format!("{directory}/ocsp.der"),
+                &format!("{directory}/stapling.ocsp"),
                 "-ndays",
                 "1",
             ],
@@ -166,7 +179,7 @@ pub fn generate(root: &Path, names: &[(&str, &str)]) {
             &[
                 "ocsp",
                 "-respin",
-                &format!("{directory}/ocsp.der"),
+                &format!("{directory}/stapling.ocsp"),
                 "-issuer",
                 "ca.crt",
                 "-cert",

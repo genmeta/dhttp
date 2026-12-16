@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["dhttp", "home", "access", "log"]
+members = ["dhttp", "api"]
 
 [workspace.package]
-version = "0.6.2"
+version = "0.8.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/genmeta/dhttp"
@@ -13,50 +13,24 @@ categories = ["network-programming"]
 
 [workspace.dependencies]
 bytes = "1"
+dhttp-identity = "0.3.0"
 dirs = "7"
-snafu = "0.9"
-serde = { version = "1", features = ["derive"] }
 futures = "0.3"
 netwatcher = { version = "0.8", features = ["tokio"] }
-matchit = "0.9"
-rustls = { version = "0.23", default-features = false }
 tokio = { version = "1" }
-toml = "1"
 tower-service = "0.3"
 tracing = "0.1"
-x509-parser = "0.18"
-bon = "3"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
 serde_json = "1"
-sea-orm-migration = { version = "2", features = ["runtime-tokio-rustls"] }
-sea-orm = { version = "2", features = ["runtime-tokio-rustls"] }
-regex = "1"
-regex-automata = "0.4"
-peg = "0.8"
-globset = "0.4"
-derive_more = "2"
-clap = { version = "4", features = ["derive"] }
-chrono = { version = "0.4", features = ["serde"] }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 
-# Pin transport sources so a standalone Git checkout needs no adjacent repositories.
-qbase = { git = "https://github.com/genmeta/dquic.git", rev = "c64cf762cbaab9f0b848cf744d4f7352b2514864" }
-qconn = { package = "qconnection", git = "https://github.com/genmeta/dquic.git", rev = "c64cf762cbaab9f0b848cf744d4f7352b2514864" }
-qtransport = { git = "https://github.com/genmeta/dquic.git", rev = "c64cf762cbaab9f0b848cf744d4f7352b2514864" }
-qprotocol = { git = "https://github.com/genmeta/dquic.git", rev = "c64cf762cbaab9f0b848cf744d4f7352b2514864" }
-qresolve = { git = "https://github.com/genmeta/dquic.git", rev = "c64cf762cbaab9f0b848cf744d4f7352b2514864" }
-qudp = { git = "https://github.com/genmeta/dquic.git", rev = "c64cf762cbaab9f0b848cf744d4f7352b2514864" }
-qrecovery = { git = "https://github.com/genmeta/dquic.git", rev = "c64cf762cbaab9f0b848cf744d4f7352b2514864" }
-qtls = { git = "https://github.com/genmeta/dquic.git", rev = "c64cf762cbaab9f0b848cf744d4f7352b2514864" }
-h3x = { git = "https://github.com/genmeta/h3x.git", rev = "90ab46c8df5332139d6ffd9eab30daa61b05bbca" }
-dhttp-home = { path = "home", version = "0.5.0", default-features = false }
-dhttp = { path = "dhttp", version = "0.6.2" }
-dhttp-access = { path = "access", version = "0.4.2" }
-dhttp-log = { path = "log", version = "0.1.0" }
-
-# h3x uses these crate names from the registry; share the pinned QUIC types.
-[patch.crates-io]
-qbase = { git = "https://github.com/genmeta/dquic.git", rev = "c64cf762cbaab9f0b848cf744d4f7352b2514864" }
-qrecovery = { git = "https://github.com/genmeta/dquic.git", rev = "c64cf762cbaab9f0b848cf744d4f7352b2514864" }
+qbase = "0.8.1"
+qconn = { package = "qconnection", version = "0.11.0", features = ["ocsp-must-staple"] }
+qtransport = "0.3.1"
+qprotocol = "0.8.0"
+qdns = "0.9.1"
+qrecovery = "0.8.0"
+qtls = { version = "0.2.1", features = ["ocsp-must-staple"] }
+h3x = "0.8.1"
+dhttp = { path = "dhttp", version = "0.8.0" }
