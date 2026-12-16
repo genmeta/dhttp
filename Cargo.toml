@@ -14,7 +14,7 @@ categories = ["network-programming"]
 [workspace.dependencies]
 bytes = "1"
 dhttp-identity = "0.3.0"
-dirs = "6"
+dirs = "7"
 futures = "0.3"
 netwatcher = { version = "0.8", features = ["tokio"] }
 tokio = { version = "1" }
