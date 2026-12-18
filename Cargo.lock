@@ -1079,9 +1079,9 @@ dependencies = [
 
 [[package]]
 name = "h3x"
-version = "0.8.1"
+version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0bb1e89696b214d51b1e4ad860b2afdd145b7ec75a9f2d866baac3cbcc7496f"
+checksum = "ed6638fc9777bb2ad9cb482f6ce80e9be4ceb12626ea01b9414ebe249a629e6d"
 dependencies = [
  "async-stream",
  "async-trait",
