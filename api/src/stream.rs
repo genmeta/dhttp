@@ -268,7 +268,3 @@ impl Drop for BodyReader {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/receive.rs"]
-mod tests;

@@ -92,11 +92,17 @@ impl From<dhttp::Error> for Error {
         {
             return error.clone();
         }
+        if let Core::Io(source) = &cause
+            && let Some(h3) = source
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<dhttp::H3Error>())
+        {
+            return Self::from(h3.clone());
+        }
         let code = match &cause {
             Core::InvalidRequest(_) => ErrorCode::InvalidArgument,
-            Core::RemoteIdentityChanged => ErrorCode::RemoteIdentityChanged,
-            Core::AlreadyListening(_) => ErrorCode::AlreadyListening,
-            Core::Tls(_) => ErrorCode::Identity,
+            Core::Stopped => ErrorCode::Closed,
+            Core::Tls(_) | Core::Identity(_) => ErrorCode::Identity,
             Core::NetworkNotInitialized | Core::Quic(_) => ErrorCode::Network,
             Core::Http3(_) => ErrorCode::Protocol,
             Core::Io(_) => ErrorCode::Io,
@@ -124,7 +130,16 @@ impl From<dhttp::BoxError> for Error {
     fn from(cause: dhttp::BoxError) -> Self {
         match cause.downcast::<Self>() {
             Ok(error) => *error,
-            Err(cause) => Self::from(dhttp::Error::from(cause)),
+            Err(cause) => match cause.downcast::<dhttp::H3Error>() {
+                Ok(h3) => Self::from(*h3),
+                Err(cause) => Self::from(std::io::Error::other(cause)),
+            },
         }
+    }
+}
+
+impl From<dhttp::H3Error> for Error {
+    fn from(error: dhttp::H3Error) -> Self {
+        Self::from(dhttp::Error::Http3(error))
     }
 }

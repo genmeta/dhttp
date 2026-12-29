@@ -1,7 +1,6 @@
 use super::*;
 use bytes::Bytes;
 use http_body::Frame;
-use tower_service::Service as _;
 
 fn empty_request() -> http::Request<dhttp::Body> {
     http::Request::new(dhttp::Body::default())
@@ -29,7 +28,7 @@ async fn exceptions_and_panics_before_headers_produce_an_empty_500() {
     ];
     for handler in handlers {
         let scope = Scope::new();
-        let mut service = Service {
+        let service = Service {
             handler,
             scope: scope.clone(),
         };
@@ -51,7 +50,7 @@ async fn exceptions_and_panics_before_headers_produce_an_empty_500() {
 #[tokio::test]
 async fn listener_cancellation_stops_handlers_before_headers_and_pending_response_bodies() {
     let scope = Scope::new();
-    let mut service = Service {
+    let service = Service {
         handler: Arc::new(|_: ServerRequest| {
             futures::future::pending::<Result<ServerResponse>>().boxed()
         }),

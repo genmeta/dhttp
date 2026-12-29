@@ -1,0 +1,138 @@
+#[path = "../src/lib.rs"]
+pub mod implementation;
+pub use implementation::*;
+
+mod support;
+
+use dquic::{Dock, Role, RootCerts, Transport, dbasis::EndpointAddr, qtls::PemObject};
+use std::{fs, time::Duration};
+use tokio::io::AsyncWriteExt;
+
+#[tokio::test]
+async fn crossed_dials_keep_the_peer_with_its_connection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    support::credentials::generate(
+        root,
+        &[("alice", "alice.dhttp.net"), ("bob", "bob.dhttp.net")],
+    );
+    RootCerts::set([
+        CertificateDer::from_pem_slice(&fs::read(root.join("ca.crt")).unwrap()).unwrap(),
+    ])
+    .unwrap();
+    init().await.unwrap();
+    let socket = Dock::global()
+        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
+        .unwrap();
+    let alice = load_from(&root.join("alice")).await.unwrap();
+    let bob = load_from(&root.join("bob")).await.unwrap();
+    for endpoint in [&alice, &bob] {
+        NameServices::global().unwrap().insert(
+            endpoint.name(),
+            [EndpointAddr::direct(socket.socket().address())].into_iter(),
+        );
+        endpoint
+            .fallback(|req, mut res| async move {
+                assert_eq!(
+                    req.extension::<RemoteAuthority>()?.is_none(),
+                    req.uri()?.path() == "/anon"
+                );
+                res.shutdown().await?;
+                Ok(())
+            })
+            .unwrap();
+        endpoint.listen(Scope::Loopback).await.unwrap();
+    }
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // Both peers start dialing before the current-thread executor can complete a handshake.
+        let (a, b) = tokio::try_join!(
+            ClientAction::get(&alice, "https://bob~/"),
+            ClientAction::get(&bob, "https://alice~/")
+        )
+        .unwrap();
+        let a_key = a.0.extension::<LocalAuthority>().unwrap();
+        let b_key = b.0.extension::<LocalAuthority>().unwrap();
+        for (mut req, res) in [a, b] {
+            req.shutdown().await.unwrap();
+            res.head_ready().await.unwrap();
+        }
+        let (a_pool, b_pool) = {
+            let pools = pool::POOLS.lock().unwrap();
+            assert_eq!(pools.len(), 2);
+            (pools[&a_key].clone(), pools[&b_key].clone())
+        };
+        for (owner, peers, target, preferred) in [
+            (&alice, a_pool, bob.name(), Role::Client),
+            (&bob, b_pool, alice.name(), Role::Server),
+        ] {
+            // The server's handshake callback may run after the client opened its first stream.
+            let (outgoing, incoming) = loop {
+                let (outgoing, _) = peers.get(target, Role::Client).unwrap();
+                let (incoming, _) = peers.get(target, Role::Server).unwrap();
+                if outgoing.quic_connection().role() == Role::Client
+                    && incoming.quic_connection().role() == Role::Server
+                {
+                    break (outgoing, incoming);
+                }
+                tokio::task::yield_now().await;
+            };
+            for h3 in [outgoing, incoming] {
+                let (mut req, res) = h3.get("/both").await.unwrap();
+                req.shutdown().await.unwrap();
+                res.head_ready().await.unwrap();
+            }
+            let (chosen, identity) = peers.get(target, preferred).unwrap();
+            let (mut req, res) = ClientAction::get(owner, format!("https://{target}/selected"))
+                .await
+                .unwrap();
+            let remote = res.extension::<RemoteAuthority>().unwrap().unwrap();
+            assert!(std::ptr::eq(identity.certificates(), remote.certificates()));
+            req.shutdown().await.unwrap();
+            res.head_ready().await.unwrap();
+            if preferred == Role::Server {
+                drop(chosen.goaway());
+                let (fallback, other) = peers.get(target, preferred).unwrap();
+                assert_eq!(fallback.quic_connection().role(), Role::Client);
+                assert!(!std::ptr::eq(identity.certificates(), other.certificates()));
+                assert_eq!(other.name(), target);
+            }
+        }
+        // Bob must stop lending old connections even when Alice was an anonymous client's server.
+        let (mut req, res) = get("https://alice~/anon").await.unwrap();
+        req.shutdown().await.unwrap();
+        res.head_ready().await.unwrap();
+        assert!(pool::Pool::lookup(None, alice.name()).is_some());
+        assert!(pool::Pool::lookup(Some(bob.name()), alice.name()).is_some());
+        ArcH3Endpoint::from(alice.clone()).dismiss();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while pool::Pool::lookup(None, alice.name()).is_some()
+                || pool::Pool::lookup(Some(bob.name()), alice.name()).is_some()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("GOAWAY must retire the old endpoint from both peer pools");
+        assert!(pool::Pool::lookup(Some(alice.name()), bob.name()).is_none());
+        alice
+            .fallback(|_, mut res| async move {
+                res.set_status(StatusCode::NO_CONTENT);
+                res.shutdown().await?;
+                Ok(())
+            })
+            .unwrap();
+        alice.listen(Scope::Loopback).await.unwrap();
+        for (mut req, res) in [
+            get("https://alice~/anon").await.unwrap(),
+            ClientAction::get(&bob, "https://alice~/new").await.unwrap(),
+        ] {
+            req.shutdown().await.unwrap();
+            res.head_ready().await.unwrap();
+            assert_eq!(res.status().unwrap(), StatusCode::NO_CONTENT);
+        }
+    })
+    .await
+    .unwrap();
+    shutdown().await.unwrap();
+}
