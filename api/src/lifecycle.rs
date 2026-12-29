@@ -129,7 +129,3 @@ impl Drop for Inner {
         self.cancel.cancel();
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/lifecycle.rs"]
-mod tests;

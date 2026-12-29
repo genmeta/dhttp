@@ -1,15 +1,14 @@
 use crate::{BodyReader, Error, ErrorCode, Result, UploadBody, lifecycle::Scope};
-use dhttp_identity::name::DhttpName;
+use dhttp::{ClientAction, Endpoint, EndpointExt, ReadResponse, WriteRequest};
 use http_body_util::BodyExt;
-use qtls::{CertificateDer, PemObject, PrivateKeyDer};
 use std::{
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::Duration,
 };
-use tokio::{fs, io::AsyncReadExt, sync::oneshot};
+use tokio::sync::oneshot;
 
 /// Shared SDK handle. Clones share ownership; separately loaded handles do not.
 /// Closing one handle leaves the global network and other handles usable.
@@ -19,7 +18,7 @@ pub struct Client {
 }
 
 pub(crate) struct ClientInner {
-    pub endpoint: dhttp::Endpoint,
+    pub endpoint: RwLock<Option<Arc<Endpoint>>>,
     pub scope: Scope,
     pub profile: Option<PathBuf>,
     pub control: tokio::sync::Mutex<()>,
@@ -27,28 +26,30 @@ pub(crate) struct ClientInner {
 
 impl Client {
     pub fn anonymous() -> Self {
-        Self::new(dhttp::Endpoint::anonymous(), None)
+        Self::new(None, None)
     }
 
     pub async fn load(name: impl AsRef<str>) -> Result<Self> {
-        let identity = load_identity(name.as_ref()).await?;
-        Ok(Self::new(dhttp::Endpoint::from(identity), None))
+        let identity = Endpoint::load(name.as_ref())
+            .await
+            .map_err(identity_error)?;
+        Ok(Self::new(Some(identity), None))
     }
 
     pub async fn load_from(path: impl AsRef<Path>) -> Result<Self> {
         let path = std::path::absolute(path.as_ref())?;
-        let identity = load_identity_from(&path).await?;
-        Ok(Self::new(dhttp::Endpoint::from(identity), Some(path)))
+        let identity = dhttp::load_from(&path).await.map_err(identity_error)?;
+        Ok(Self::new(Some(identity), Some(path)))
     }
 
-    pub fn from_endpoint(endpoint: dhttp::Endpoint) -> Self {
-        Self::new(endpoint, None)
+    pub fn from_endpoint(endpoint: Arc<Endpoint>) -> Self {
+        Self::new(Some(endpoint), None)
     }
 
-    fn new(endpoint: dhttp::Endpoint, profile: Option<PathBuf>) -> Self {
+    fn new(endpoint: Option<Arc<Endpoint>>, profile: Option<PathBuf>) -> Self {
         Self {
             inner: Arc::new(ClientInner {
-                endpoint,
+                endpoint: RwLock::new(endpoint),
                 scope: Scope::new(),
                 profile,
                 control: tokio::sync::Mutex::new(()),
@@ -57,12 +58,31 @@ impl Client {
     }
 
     pub async fn name(&self) -> Option<String> {
-        self.inner.endpoint.name().map(str::to_owned)
+        self.inner
+            .endpoint
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|ep| ep.name().to_owned())
     }
 
     pub async fn local_authority(&self) -> Result<Option<dhttp::LocalAuthority>> {
         self.inner.scope.ensure_open()?;
-        self.inner.endpoint.local_authority().map_err(Into::into)
+        self.inner
+            .endpoint
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|ep| {
+                dhttp::LocalAuthority::from_signing_key(
+                    ep.name().into(),
+                    ep.cert_chain().to_vec(),
+                    ep.signing_key().clone(),
+                    ep.ocsp().to_vec(),
+                )
+                .map_err(identity_error)
+            })
+            .transpose()
     }
 
     /// Apply a successful OCSP replacement to the endpoint shared by this handle.
@@ -70,15 +90,14 @@ impl Client {
     pub async fn reload(&self) -> Result<()> {
         let _control = self.inner.control.lock().await;
         self.inner.scope.ensure_open()?;
-        let endpoint = &self.inner.endpoint;
-        let name = endpoint.name().ok_or_else(|| {
+        let name = self.name().await.ok_or_else(|| {
             Error::new(ErrorCode::Identity, "anonymous client has no credentials")
         })?;
         let replacement = match &self.inner.profile {
-            Some(path) => load_identity_from(path).await?,
-            None => load_identity(name).await?,
+            Some(path) => dhttp::load_from(path).await.map_err(identity_error)?,
+            None => Endpoint::load(&name).await.map_err(identity_error)?,
         };
-        endpoint.replace_identity(replacement)?;
+        *self.inner.endpoint.write().unwrap() = Some(replacement);
         Ok(())
     }
 
@@ -90,7 +109,7 @@ impl Client {
         options: RequestOptions,
     ) -> Result<ResponseFuture> {
         let operation = self.inner.scope.register()?;
-        let endpoint = self.inner.endpoint.clone();
+        let endpoint = self.inner.endpoint.read().unwrap().clone();
         let (sender, response) = oneshot::channel();
         let state = operation.state.clone();
         let response_state = state.clone();
@@ -143,7 +162,7 @@ impl Client {
 /// the standard http::Request instead of a second message representation.
 #[derive(Default)]
 pub struct RequestOptions {
-    pub expected_remote_owner_hash: Option<dhttp::OwnerHash>,
+    pub expected_remote_owner_hash: Option<String>,
     /// Total exchange deadline, including upload and response consumption.
     /// None leaves duration under caller control.
     pub timeout: Option<Duration>,
@@ -196,7 +215,7 @@ impl Drop for ResponseFuture {
 }
 
 async fn exchange(
-    endpoint: dhttp::Endpoint,
+    endpoint: Option<Arc<Endpoint>>,
     message: http::Request<Option<UploadBody>>,
     options: RequestOptions,
     state: Arc<crate::lifecycle::OperationState>,
@@ -212,13 +231,35 @@ async fn exchange(
         })),
         None => http_body_util::Either::Right(http_body_util::Empty::<bytes::Bytes>::new()),
     });
+    let method = message.method().clone();
+    let uri = message.uri().clone();
+    let (upload, response) = match endpoint {
+        Some(ep) => ep.execute(method.clone(), uri).await?,
+        None => dhttp::execute(method.clone(), uri).await?,
+    };
     if let Some(owner) = options.expected_remote_owner_hash {
-        message.extensions_mut().insert(owner);
+        let remote = response
+            .extension::<dhttp::RemoteAuthority>()?
+            .ok_or_else(|| identity_error("missing server identity"))?;
+        let (_, actual) = subject_key(remote.certificates())?;
+        if actual != owner {
+            return Err(Error::new(
+                ErrorCode::RemoteIdentityChanged,
+                "remote owner mismatch",
+            ));
+        }
     }
-    let (upload, response) = endpoint.exchange(message).await?;
-    let pumping = async { Ok(upload.await?) };
+    *message.uri_mut() = upload.uri()?;
+    message.extensions_mut().remove::<dhttp::LocalAuthority>();
+    message.extensions_mut().remove::<dhttp::RemoteAuthority>();
+    if let Some(trailers) = message.extensions_mut().remove::<dhttp::Trailers>() {
+        for (name, value) in &trailers.headers() {
+            upload.append_trailer(name.clone(), value.clone());
+        }
+    }
+    let pumping = async { Ok(upload.write_request(message).await?) };
     let receiving = async move {
-        let response = response.await?;
+        let response = response.read_response(method).await?;
         let (parts, body) = response.into_parts();
         let (body, reading) = BodyReader::bridge(body, state.clone());
         let response = http::Response::from_parts(parts, body);
@@ -241,84 +282,40 @@ impl Default for Client {
     }
 }
 
-async fn load_identity(name: &str) -> Result<Arc<qbase::endpoint::Endpoint>> {
-    let canonical = dhttp::normalize_name(name).ok_or_else(|| {
-        Error::new(
-            ErrorCode::InvalidArgument,
-            format!("invalid DHTTP name: {name}"),
-        )
-    })?;
-    let home = dirs::home_dir()
-        .ok_or_else(|| Error::new(ErrorCode::Identity, "cannot locate user home directory"))?;
-    let dir = home.join(".dhttp").join(
-        canonical
-            .strip_suffix(DhttpName::SUFFIX)
-            .expect("normalized name has a suffix"),
-    );
-    load_credentials(&canonical, &dir).await
+fn identity_error(error: impl std::fmt::Display) -> Error {
+    Error::new(ErrorCode::Identity, error.to_string())
 }
 
-async fn load_identity_from(path: &Path) -> Result<Arc<qbase::endpoint::Endpoint>> {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(dhttp::normalize_name)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::InvalidArgument,
-                format!("invalid DHTTP name: {}", path.display()),
-            )
-        })?;
-    load_credentials(&name, path).await
-}
-
-fn file_error(path: &Path, source: impl std::fmt::Display) -> Error {
-    Error::new(ErrorCode::Identity, format!("{}: {source}", path.display()))
-}
-
-async fn load_credentials(name: &str, path: &Path) -> Result<Arc<qbase::endpoint::Endpoint>> {
-    let ssl = path.join("ssl");
-    let cert = ssl.join("fullchain.crt");
-    let pem = fs::read(&cert).await.map_err(|e| file_error(&cert, e))?;
-    let chain = CertificateDer::pem_slice_iter(&pem)
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| file_error(&cert, e))?;
-    if chain.is_empty() {
-        return Err(file_error(&cert, "empty certificate chain"));
+pub(crate) fn subject_key(certs: &[dhttp::CertificateDer<'_>]) -> Result<(Vec<u8>, String)> {
+    use x509_parser::{
+        extensions::ParsedExtension, oid_registry::OID_X509_EXT_SUBJECT_KEY_IDENTIFIER,
+        parse_x509_certificate,
+    };
+    let bad = || identity_error("invalid DHTTP subject key identifier");
+    let (_, leaf) = parse_x509_certificate(certs.first().ok_or_else(bad)?).map_err(|_| bad())?;
+    let ext = leaf
+        .get_extension_unique(&OID_X509_EXT_SUBJECT_KEY_IDENTIFIER)
+        .map_err(|_| bad())?
+        .ok_or_else(bad)?;
+    let ParsedExtension::SubjectKeyIdentifier(id) = ext.parsed_extension() else {
+        return Err(bad());
+    };
+    let mut fields = std::str::from_utf8(id.0).map_err(|_| bad())?.split(':');
+    let sequence = fields
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(bad)?;
+    if sequence > i32::MAX as u32 || !matches!(fields.next(), Some("0" | "1")) {
+        return Err(bad());
     }
-    let key = read_key(&ssl.join("privkey.pem")).await?;
-    let staple = ssl.join("stapling.ocsp");
-    let ocsp = fs::read(&staple)
-        .await
-        .map_err(|e| file_error(&staple, e))?;
-    if ocsp.is_empty() {
-        return Err(file_error(&staple, "empty OCSP staple"));
-    }
-    qbase::endpoint::Endpoint::new(name, chain, key, ocsp)
-        .map_err(|error| Error::new(ErrorCode::Identity, format!("credentials: {error}")))
-}
-
-async fn read_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
-    let mut file = fs::File::open(path)
-        .await
-        .map_err(|e| file_error(path, e))?;
-    #[cfg(unix)]
+    let owner = fields.next().ok_or_else(bad)?;
+    if fields.next().is_some()
+        || owner.len() != 64
+        || !owner
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
     {
-        use std::os::unix::fs::PermissionsExt;
-        let metadata = file.metadata().await.map_err(|e| file_error(path, e))?;
-        if metadata.permissions().mode() & 0o777 != 0o400 {
-            return Err(file_error(
-                path,
-                std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "private key must have mode 0400",
-                ),
-            ));
-        }
+        return Err(bad());
     }
-    let mut pem = Vec::new();
-    file.read_to_end(&mut pem)
-        .await
-        .map_err(|e| file_error(path, e))?;
-    PrivateKeyDer::from_pem_slice(&pem).map_err(|e| file_error(path, e))
+    Ok((id.0.to_vec(), owner.into()))
 }

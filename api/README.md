@@ -140,7 +140,7 @@ use http_body_util::{BodyExt, Full};
 # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 let endpoint = Client::load_from("/path/to/home/alice").await?;
 let listener = endpoint.listen(dhttp::Scope::Loopback.into(), |request: ServerRequest| async move {
-    let verified = request.extensions().get::<dhttp::HandshakeSummary>().and_then(|summary| summary.remote.as_ref());
+    let verified = request.extensions().get::<dhttp::RemoteAuthority>();
     let _ = verified;
     let body = Full::new(Bytes::from_static(b"hello"))
         .map_err(|never| match never {})
@@ -155,7 +155,7 @@ endpoint.close().await;
 
 handler 返回前发生异常或 panic 时生成空的 500，异常详情只记录到诊断日志。
 返回响应后的 Body 错误终止该流，不重新发送 500。可信身份保留在标准请求/响应
-extensions 中的核心 HandshakeSummary / RemoteAuthority；请求 header 和 URI 不参与身份构造。
+extensions 的 `RemoteAuthority` 中。匿名请求没有该扩展。
 公共层不定义第二份 HTTP 消息结构，也不新增 handler trait；listen 接收闭包。
 
 ## 已确定的生命周期
@@ -164,12 +164,11 @@ extensions 中的核心 HandshakeSummary / RemoteAuthority；请求 header 和 U
 - close 默认立即取消，不隐式排空。listener 先撤销登记，再取消其 handler、请求接收和响应 Body。
 - client close 拒绝新操作，取消并等待自有交换和 listener 清理，保留共享 Network/连接池。
 - close 幂等。Client 克隆共享同一份 SDK 所有权；独立加载的句柄各自管理任务，即使名称相同。
-  同名服务登记沿用核心规则，只允许一个 listener。
+  SDK 对同一名称只允许一个活动 listener。Rust 核心直接调用 `listen` 时可以替换监听范围。
 - Drop 只触发补充清理；适配器必须将语言侧显式 close/cancel 转换为这些原生操作。
 - reload 成功才替换当前 Client 及其克隆的 Endpoint；失败保留原凭据。
-  显式 profile 使用绝对路径重读。reload 不自动获取 OCSP；
-  证书链或私钥轮换需重启，既有连接继续沿用其握手身份。
-- 此阶段仍沿用核心按名称更新 TLS 登记的 reload 语义；语言适配需要保留同名登记的唯一所有权。
+  显式 profile 使用绝对路径重读。reload 不自动获取 OCSP。
+  已登记的同名端点在注销前继续使用首份凭据。关闭对应 listener 后重新登记才能使用新凭据，既有连接保留握手身份。
 
 ## 验证
 

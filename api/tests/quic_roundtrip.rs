@@ -1,43 +1,20 @@
 //! SDK bridge acceptance over real UDP/TLS/H3; isolated process and temporary profiles.
 use bytes::Bytes;
-use dhttp::resolve::{EndpointAddr, Family, Resolve, ResolveFuture, Source};
 use dhttp_api::{
     Client, Error, ErrorCode, RequestOptions, ServerRequest, ServerResponse, upload_channel,
 };
-use futures::{FutureExt, StreamExt};
+use dquic::Dock;
+use dquic::{
+    dbasis::EndpointAddr,
+    qtls::{self, PemObject},
+};
 use http::{HeaderMap, Method};
 use http_body::Frame;
 use http_body_util::{BodyExt, Full, StreamBody};
-use qprotocol::Dock;
-use std::{fmt, fs, sync::Arc, time::Duration};
+use std::{fs, time::Duration};
 
 #[path = "../../dhttp/tests/support/credentials.rs"]
 mod credentials;
-
-#[derive(Debug)]
-struct Resolver(EndpointAddr);
-impl fmt::Display for Resolver {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("SDK local test resolver")
-    }
-}
-impl dhttp::resolve::Publish for Resolver {
-    fn publish<'a>(
-        &'a self,
-        _: &mut dyn Iterator<Item = dhttp::resolve::EndpointAddr>,
-    ) -> dhttp::resolve::PublishFuture<'a> {
-        Box::pin(async { Ok(()) })
-    }
-}
-impl Resolve for Resolver {
-    fn lookup<'a>(&'a self, name: &'a str, _: &'a str, _: Option<Family>) -> ResolveFuture<'a> {
-        async move {
-            assert!(matches!(name, "server.dhttp.net" | "alice.dhttp.net"));
-            Ok(futures::stream::iter([(Source::System, self.0)]).boxed())
-        }
-        .boxed()
-    }
-}
 
 fn get(path: &str) -> http::Request<Option<dhttp_api::UploadBody>> {
     http::Request::builder()
@@ -55,14 +32,10 @@ async fn read_body(response: &dhttp_api::ClientResponse) -> dhttp_api::Result<By
 }
 
 async fn handler(request: ServerRequest) -> dhttp_api::Result<ServerResponse> {
-    let handshake = request
-        .extensions()
-        .get::<dhttp::HandshakeSummary>()
-        .unwrap();
-    assert_eq!(handshake.local.as_ref().unwrap().name(), "server.dhttp.net");
+    let caller = request.extensions().get::<dhttp::RemoteAuthority>();
     match request.uri().path() {
         "/echo" => {
-            assert_eq!(handshake.remote.as_ref().unwrap().name(), "alice.dhttp.net");
+            assert_eq!(caller.unwrap().name(), "alice.dhttp.net");
             assert_eq!(request.headers().get_all("x-repeat").iter().count(), 2);
             // Return headers before reading any upload bytes. The standard Body
             // keeps reading the request and writing the response concurrently.
@@ -92,7 +65,7 @@ async fn handler(request: ServerRequest) -> dhttp_api::Result<ServerResponse> {
             Ok(http::Response::new(body.boxed_unsync()))
         }
         "/anonymous" => {
-            assert!(handshake.remote.is_none());
+            assert!(caller.is_none());
             Ok(http::Response::new(
                 Full::new(Bytes::from_static(b"anonymous"))
                     .map_err(|never| match never {})
@@ -132,15 +105,17 @@ async fn acceptance() {
         .ephemeral_socket("127.0.0.1:0".parse().unwrap())
         .unwrap();
     let address = EndpointAddr::direct(socket.socket().address());
-    dhttp::resolve::NameService::add(Arc::new(Resolver(address)));
-    dhttp_api::init().await.unwrap();
     let ca = fs::read(root.join("ca.crt")).unwrap();
     qtls::RootCerts::set(
-        rustls_pemfile::certs(&mut ca.as_slice())
+        qtls::CertificateDer::pem_slice_iter(&ca)
             .collect::<std::result::Result<Vec<_>, _>>()
             .unwrap(),
     )
     .unwrap();
+    dhttp_api::init().await.unwrap();
+    dhttp::NameServices::global()
+        .unwrap()
+        .insert("server.dhttp.net", [address].into_iter());
     let server = Client::load_from(root.join("server")).await.unwrap();
     let alice = Client::load_from(root.join("alice")).await.unwrap();
     let bob = Client::load_from(root.join("bob")).await.unwrap();
@@ -183,7 +158,7 @@ async fn acceptance() {
     assert_eq!(read_body(&response).await.unwrap(), "anonymous");
     assert!(response.body().trailers().await.unwrap().is_empty());
 
-    // Both endpoints can independently dial each other over authenticated connections.
+    // The server has no mapping for Alice and must reuse the accepted connection.
     let reverse_listener = alice
         .listen(
             dhttp::Scope::Loopback.into(),
@@ -191,10 +166,7 @@ async fn acceptance() {
                 assert_eq!(
                     request
                         .extensions()
-                        .get::<dhttp::HandshakeSummary>()
-                        .unwrap()
-                        .remote
-                        .as_ref()
+                        .get::<dhttp::RemoteAuthority>()
                         .unwrap()
                         .name(),
                     "server.dhttp.net"
@@ -265,9 +237,7 @@ async fn acceptance() {
 
     // A pin is checked on an already pooled connection before sending anything.
     let options = RequestOptions {
-        expected_remote_owner_hash: Some(
-            dhttp::OwnerHash::try_from("f".repeat(64).as_str()).unwrap(),
-        ),
+        expected_remote_owner_hash: Some("f".repeat(64)),
         ..Default::default()
     };
     let result = alice.request(get("ok"), options).await.unwrap().await;
@@ -308,6 +278,7 @@ async fn acceptance() {
 
     let (writer, body) = upload_channel();
     let mut message = get("pending-body");
+    *message.method_mut() = Method::POST;
     *message.body_mut() = Some(body);
     let response = alice
         .request(message, RequestOptions::default())

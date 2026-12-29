@@ -2,16 +2,13 @@ use crate::{
     BodyReader, Client, Error, ErrorCode, Result,
     lifecycle::{Operation, Scope},
 };
+use dhttp::{ArcH3Endpoint, ReadRequest, ServerAction, WriteResponse};
 use futures::{FutureExt, future::BoxFuture};
 use http_body_util::{BodyExt, StreamBody};
-use std::{
-    future::Future,
-    sync::Arc,
-    task::{Context, Poll},
-};
+use std::{future::Future, sync::Arc};
 use tokio::sync::Mutex;
 
-/// Standard request; verified HandshakeSummary remains in its extensions.
+/// Authenticated callers carry a RemoteAuthority in the request extensions.
 pub type ServerRequest = http::Request<BodyReader>;
 pub type ServerResponse = http::Response<dhttp::Body>;
 
@@ -24,18 +21,11 @@ struct Service {
     scope: Scope,
 }
 
-impl tower_service::Service<http::Request<dhttp::Body>> for Service {
-    type Response = ServerResponse;
-    type Error = dhttp::BoxError;
-    type Future = BoxFuture<'static, std::result::Result<Self::Response, Self::Error>>;
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
-        Poll::Ready(
-            self.scope
-                .ensure_open()
-                .map_err(|error| Box::new(error) as _),
-        )
-    }
-    fn call(&mut self, request: http::Request<dhttp::Body>) -> Self::Future {
+impl Service {
+    fn call(
+        &self,
+        request: http::Request<dhttp::Body>,
+    ) -> BoxFuture<'static, Result<ServerResponse>> {
         let scope = self.scope.clone();
         let handler = self.handler.clone();
         Box::pin(async move {
@@ -121,7 +111,6 @@ impl Drop for ListenerInner {
 
 impl Client {
     /// Register a named endpoint's service. Anonymous handles cannot listen.
-    /// Default discovery/publication will be layered here in the next stage.
     pub async fn listen<F, Fut>(&self, scopes: dhttp::Scopes, handler: F) -> Result<Listener>
     where
         F: Fn(ServerRequest) -> Fut + Send + Sync + 'static,
@@ -129,33 +118,53 @@ impl Client {
     {
         let _control = self.inner.control.lock().await;
         let operation = self.inner.scope.register()?;
-        let endpoint = self.inner.endpoint.clone();
-        if endpoint.name().is_none() {
+        let Some(endpoint) = self.inner.endpoint.read().unwrap().clone() else {
             return Err(Error::new(
                 ErrorCode::Identity,
                 "anonymous client cannot listen",
             ));
-        }
+        };
         let state = operation.state.clone();
         let scope = Scope::new();
-        let listening = state
+        let registered = state
             .run(async {
                 crate::init().await?;
-                endpoint
-                    .listen(
-                        scopes,
-                        Service {
-                            handler: Arc::new(move |request| Box::pin(handler(request))),
-                            scope: scope.clone(),
-                        },
-                    )
-                    .map_err(Into::into)
+                // SDK handles loaded independently can still share the same endpoint.
+                static REGISTRATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                let _registration = REGISTRATION.lock().unwrap();
+                let registered = ArcH3Endpoint::from(endpoint.clone());
+                if registered.scopes().is_some() {
+                    return Err(Error::new(
+                        ErrorCode::AlreadyListening,
+                        "endpoint is already listening",
+                    ));
+                }
+                let service = Service {
+                    handler: Arc::new(move |request| Box::pin(handler(request))),
+                    scope: scope.clone(),
+                };
+                endpoint.fallback(move |req, res| {
+                    let service = service.clone();
+                    async move {
+                        let method = req.method()?;
+                        let request = req.read_request().await?;
+                        let response = service.call(request).await.map_err(|e| {
+                            dhttp::H3ErrorCode::RequestCancelled.stream(e.to_string())
+                        })?;
+                        res.write_response(response, method).await
+                    }
+                })?;
+                if let Err(error) = registered.listen(scopes) {
+                    registered.dismiss();
+                    return Err(error.into());
+                }
+                Ok(registered)
             })
             .await?;
         let task_state = state.clone();
         let task = tokio::spawn(async move {
             task_state.cancel.cancelled().await;
-            drop(listening);
+            registered.dismiss();
             scope.close().await;
             drop(operation);
         });
@@ -165,7 +174,3 @@ impl Client {
         })))
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/server.rs"]
-mod tests;

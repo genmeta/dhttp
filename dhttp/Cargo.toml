@@ -9,67 +9,22 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
-[lib]
-path = "src/dhttp.rs"
-
-[features]
-home = [
-    "dep:der",
-    "dep:dirs",
-    "dep:hyper",
-    "dep:hyper-util",
-    "dep:scopeguard",
-    "dep:sha1",
-    "dep:tempfile",
-    "dep:tokio-rustls",
-    "dep:webpki-roots",
-    "dep:x509-cert",
-    "dep:x509-ocsp",
-    "dep:x509-parser",
-    "tokio/fs",
-]
-
 [dependencies]
-bytes.workspace = true
-derive_more = { version = "2", features = ["display", "from"] }
-dhttp-identity.workspace = true
-der = { version = "0.7", optional = true }
-dirs = { workspace = true, optional = true }
+derive_more = { version = "2", features = ["deref", "deref_mut"] }
+dirs.workspace = true
+dquic.workspace = true
 futures.workspace = true
 h3x.workspace = true
 http.workspace = true
-http-body.workspace = true
-http-body-util.workspace = true
-hyper = { version = "1", features = ["client", "http1"], optional = true }
-hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 netwatcher.workspace = true
-qbase.workspace = true
-qconn.workspace = true
-qdns.workspace = true
-qprotocol.workspace = true
-qrecovery.workspace = true
-qtls.workspace = true
-qtransport.workspace = true
-scopeguard = { version = "1", optional = true }
-sha1 = { version = "0.11", optional = true }
-tempfile = { version = "3", optional = true }
-tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "rt", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
-tower = { version = "0.5", features = ["util"] }
-tower-service.workspace = true
+thiserror = "2"
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tracing.workspace = true
-webpki-roots = { version = "1", optional = true }
-x509-cert = { version = "0.2", optional = true }
-x509-ocsp = { version = "0.2", optional = true }
-x509-parser = { version = "0.18", optional = true }
 
-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
-libc = "0.2.189"
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 socket2 = "0.6"
 
 [dev-dependencies]
-async-stream = "0.3"
-rustls-pemfile = "2"
-scopeguard = "1"
 tempfile = "3"
-tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }

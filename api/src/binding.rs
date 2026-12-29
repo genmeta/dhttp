@@ -3,6 +3,10 @@ use crate::{
     Cancellation, Client, Error, ErrorCode, RequestOptions, ResponseFuture, Result, ServerRequest,
     ServerResponse, UploadWriter,
 };
+use dquic::{
+    dbasis::EndpointAddr,
+    qtls::{self, PemObject},
+};
 use http::HeaderMap;
 use std::{
     sync::{Arc, Mutex},
@@ -76,10 +80,17 @@ impl Exchange {
                 RequestOptions {
                     timeout: timeout_ms.map(|millis| Duration::from_millis(millis.into())),
                     expected_remote_owner_hash: owner_hash
-                        .as_deref()
-                        .map(dhttp::OwnerHash::try_from)
-                        .transpose()
-                        .map_err(invalid)?,
+                        .map(|owner| {
+                            if owner.len() != 64
+                                || !owner
+                                    .bytes()
+                                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                            {
+                                return Err(invalid("expected 64 lowercase hexadecimal digits"));
+                            }
+                            Ok(owner)
+                        })
+                        .transpose()?,
                 },
             )
             .await?;
@@ -116,9 +127,13 @@ where
     Fut: std::future::Future<Output = Result<()>> + Send + 'static,
 {
     init(Vec::new(), None).await?;
+    let local = client
+        .local_authority()
+        .await?
+        .ok_or_else(|| Error::new(ErrorCode::Identity, "anonymous client cannot listen"))?;
     client
         .listen(scopes(names)?, move |request| {
-            let (incoming, response) = Incoming::new(request);
+            let (incoming, response) = Incoming::new(request, local.clone());
             let handled = dispatch(Arc::new(incoming));
             async move {
                 handled.await?;
@@ -150,6 +165,7 @@ pub fn response_authority(
 }
 
 pub struct Incoming {
+    local: dhttp::LocalAuthority,
     pub request: http::Request<Arc<crate::BodyReader>>,
     response: Mutex<Option<oneshot::Sender<ServerResponse>>>,
 }
@@ -157,23 +173,22 @@ impl Incoming {
     pub fn remote_authority(&self) -> Result<Option<Authority>> {
         self.request
             .extensions()
-            .get::<dhttp::HandshakeSummary>()
-            .and_then(|h| h.remote.as_ref())
+            .get::<dhttp::RemoteAuthority>()
             .map(Authority::remote)
             .transpose()
     }
 
     pub fn local_authority(&self) -> Result<&dhttp::LocalAuthority> {
-        self.request
-            .extensions()
-            .get::<dhttp::HandshakeSummary>()
-            .and_then(|summary| summary.local.as_ref())
-            .ok_or_else(|| Error::new(ErrorCode::Identity, "missing local handshake identity"))
+        Ok(&self.local)
     }
-    pub fn new(request: ServerRequest) -> (Self, oneshot::Receiver<ServerResponse>) {
+    pub fn new(
+        request: ServerRequest,
+        local: dhttp::LocalAuthority,
+    ) -> (Self, oneshot::Receiver<ServerResponse>) {
         let (send, receive) = oneshot::channel();
         (
             Self {
+                local,
                 request: request.map(Arc::new),
                 response: Mutex::new(Some(send)),
             },
@@ -223,13 +238,7 @@ impl Authority {
         certificates: &[dhttp::CertificateDer<'_>],
         public_key: &[u8],
     ) -> Result<Self> {
-        let identifier =
-            dhttp_identity::identity::extract_dhttp_subject_key_identifier(certificates)
-                .map_err(|error| Error::new(ErrorCode::Identity, error.to_string()))?;
-        let ski = dhttp_identity::identity::extract_subject_key_identifier(certificates)
-            .map_err(invalid)?
-            .unwrap_or_default()
-            .to_vec();
+        let (ski, owner_hash) = crate::client::subject_key(certificates)?;
         Ok(Self {
             name: name.to_owned(),
             certificates: certificates
@@ -237,7 +246,7 @@ impl Authority {
                 .map(|cert| cert.as_ref().to_vec())
                 .collect(),
             public_key: public_key.to_vec(),
-            owner_hash: identifier.owner_hash().to_string(),
+            owner_hash,
             subject_key_identifier: ski,
         })
     }
@@ -274,58 +283,18 @@ pub fn scopes(names: Vec<String>) -> Result<dhttp::Scopes> {
     scopes.ok_or_else(|| invalid("at least one listening scope is required"))
 }
 
-static PEERS: std::sync::LazyLock<
-    std::sync::RwLock<std::collections::HashMap<String, dhttp::resolve::EndpointAddr>>,
-> = std::sync::LazyLock::new(Default::default);
-
-#[derive(Debug)]
-struct PeerResolver;
-impl std::fmt::Display for PeerResolver {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SDK explicit peers")
-    }
-}
-impl dhttp::resolve::Publish for PeerResolver {
-    fn publish<'a>(
-        &'a self,
-        _: &mut dyn Iterator<Item = dhttp::resolve::EndpointAddr>,
-    ) -> dhttp::resolve::PublishFuture<'a> {
-        Box::pin(async { Ok(()) })
-    }
-}
-impl dhttp::resolve::Resolve for PeerResolver {
-    fn lookup<'a>(
-        &'a self,
-        name: &'a str,
-        _: &'a str,
-        family: Option<dhttp::resolve::Family>,
-    ) -> dhttp::resolve::ResolveFuture<'a> {
-        use futures::{FutureExt, StreamExt};
-        async move {
-            let peer = PEERS.read().unwrap().get(name).copied().ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "no explicit peer")
-            })?;
-            let _ = family;
-            Ok(futures::stream::iter([(dhttp::resolve::Source::System, peer)]).boxed())
-        }
-        .boxed()
-    }
-}
-
 pub async fn init(peers: Vec<(String, String)>, roots: Option<Vec<u8>>) -> Result<()> {
-    static INSTALLED: std::sync::Once = std::sync::Once::new();
     static ROOTS: tokio::sync::Mutex<Option<Vec<u8>>> = tokio::sync::Mutex::const_new(None);
     let peers = peers
         .into_iter()
         .map(|(name, address)| {
             Ok((
                 dhttp::normalize_name(&name).ok_or_else(|| invalid("invalid peer name"))?,
-                dhttp::resolve::EndpointAddr::direct(address.parse().map_err(invalid)?),
+                EndpointAddr::direct(address.parse().map_err(invalid)?),
             ))
         })
         .collect::<Result<Vec<_>>>()?;
     let mut configured = ROOTS.lock().await;
-    crate::init().await?;
     if let Some(roots) = roots {
         match configured.as_ref() {
             Some(previous) if previous != &roots => {
@@ -335,7 +304,7 @@ pub async fn init(peers: Vec<(String, String)>, roots: Option<Vec<u8>>) -> Resul
             }
             Some(_) => {}
             None => {
-                let certificates = rustls_pemfile::certs(&mut roots.as_slice())
+                let certificates = dhttp::CertificateDer::pem_slice_iter(&roots)
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .map_err(invalid)?;
                 qtls::RootCerts::set(certificates).map_err(invalid)?;
@@ -343,22 +312,26 @@ pub async fn init(peers: Vec<(String, String)>, roots: Option<Vec<u8>>) -> Resul
             }
         }
     }
-    INSTALLED.call_once(|| {
-        dhttp::resolve::NameService::add(Arc::new(dhttp::resolve::SystemDNS));
-        dhttp::resolve::NameService::add(Arc::new(PeerResolver));
-    });
-    PEERS.write().unwrap().extend(peers);
+    crate::init().await?;
+    let services = dhttp::NameServices::global()?;
+    for (name, peer) in peers {
+        services.insert(name, [peer].into_iter());
+    }
     Ok(())
 }
 
 pub fn addresses() -> Vec<String> {
-    let mut addresses: Vec<_> = dhttp::active_bindings()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|binding| binding.address)
+    let mut addresses: Vec<_> = dhttp::ArcAddrBook::global()
+        .watch_endpoints()
+        .borrow()
+        .iter()
+        .filter_map(|ep| match ep {
+            EndpointAddr::Direct { addr } => Some(*addr),
+            _ => None,
+        })
         .filter(|address| {
             matches!(
-                dhttp::resolve::EndpointAddr::direct(*address).scope(),
+                EndpointAddr::direct(*address).scope(),
                 Some(dhttp::Scope::Internal | dhttp::Scope::Loopback)
             )
         })
@@ -397,6 +370,11 @@ pub fn sign_authority(authority: &dhttp::LocalAuthority, data: &[u8]) -> Result<
 }
 
 pub fn verify(public_key: Vec<u8>, data: Vec<u8>, signature: Vec<u8>) -> Result<bool> {
-    dhttp_identity::identity::verify_signature(public_key.into(), &data, &signature)
-        .map_err(invalid)
+    let spki = rustls_pki_types::SubjectPublicKeyInfoDer::from(public_key);
+    let key = webpki::RawPublicKeyEntity::try_from(&spki).map_err(invalid)?;
+    Ok(dquic::default_provider()
+        .signature_verification_algorithms
+        .all
+        .iter()
+        .any(|algorithm| key.verify_signature(*algorithm, &data, &signature).is_ok()))
 }
