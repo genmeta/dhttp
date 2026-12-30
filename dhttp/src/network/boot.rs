@@ -6,7 +6,7 @@ use netwatcher::{AsyncWatch, Interface, async_adapter::Tokio};
 use tokio::sync::OnceCell;
 
 use super::{Network, local_addr};
-use crate::{CertificateDer, DHTTP_ROOT_CA_DER, Result};
+use crate::{CertificateDer, DHTTP_BOOTSTRAP_AUTHORITY, DHTTP_ROOT_CA_DER, Result};
 
 impl Network {
     pub(crate) async fn global() -> Result<&'static Arc<Self>> {
@@ -15,8 +15,8 @@ impl Network {
             .get_or_try_init(|| async {
                 Self::install_root_certs().await?;
                 let services = NameServices::global()?;
-                tokio::spawn(Self::join_internet(services, Family::V4));
-                tokio::spawn(Self::join_internet(services, Family::V6));
+                tokio::spawn(Self::bootstrap_from(DHTTP_BOOTSTRAP_AUTHORITY, Family::V4, services));
+                tokio::spawn(Self::bootstrap_from(DHTTP_BOOTSTRAP_AUTHORITY, Family::V6, services));
 
                 let network = Arc::new(Self::default());
                 let watcher = network.launch_netio().await?;
@@ -54,10 +54,10 @@ impl Network {
         Ok(RootCerts::set(roots)?)
     }
 
-    async fn join_internet(services: &NameServices, family: Family) {
-        let replies = services.resolve("nat.genmeta.net:20002", Some(family), None);
+    async fn bootstrap_from(name: &str, family: Family, services: &NameServices) {
+        let replies = services.resolve(name, Some(family), None);
         let Some(hosts) = std::pin::pin!(replies).next().await else {
-            tracing::warn!(%family, "STUN name resolution failed");
+            tracing::warn!(%family, "Get bootstrap nodes failed");
             return;
         };
         if hosts.is_empty() {

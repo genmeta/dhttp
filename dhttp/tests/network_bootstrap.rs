@@ -1,12 +1,21 @@
 mod support;
 
-use dhttp::{CertificateDer, DHTTP_ROOT_CA_DER, NameServices};
+use dhttp::{CertificateDer, DHTTP_BOOTSTRAP_AUTHORITY, DHTTP_ROOT_CA_DER, NameServices};
 use dquic::{Dock, RootCerts, dbasis::EndpointAddr, qtls::PemObject};
 use std::{
     env, fs,
     net::{SocketAddrV4, SocketAddrV6},
     process::Command,
 };
+
+#[test]
+fn bootstrap_authority_is_embedded_at_build_time() {
+    let bootstrap: http::Uri = env!("DHTTP_BOOTSTRAP_URL").trim().parse().unwrap();
+    assert_eq!(
+        DHTTP_BOOTSTRAP_AUTHORITY,
+        bootstrap.authority().unwrap().as_str()
+    );
+}
 
 #[tokio::test]
 async fn stun_uses_name_service_addresses_for_both_families() {
@@ -15,7 +24,7 @@ async fn stun_uses_name_service_addresses_for_both_families() {
     let v6: SocketAddrV6 = "[::1]:20002".parse().unwrap();
     let next4: SocketAddrV4 = "127.0.0.1:20003".parse().unwrap();
     NameServices::global().unwrap().insert(
-        "nat.genmeta.net:20002",
+        DHTTP_BOOTSTRAP_AUTHORITY,
         [v4.into(), v6.into(), next4.into()]
             .into_iter()
             .map(EndpointAddr::direct),

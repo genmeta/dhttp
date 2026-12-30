@@ -53,14 +53,19 @@ Keep `dhttp`, `dquic` and `h3x` in sibling directories. The workspace uses local
 dquic 0.13 with shared QUIC endpoints and h3x 0.11 with native message extensions.
 The integration tests use OpenSSL, temporary credentials and loopback UDP.
 
+Set `DHTTP_BOOTSTRAP_URL` before building, including when using dhttp as a dependency.
+The build embeds the STUN host and port in the binary.
+
 ```sh
+export DHTTP_BOOTSTRAP_URL=https://bootstrap.genmeta.net:20002
 cargo test --locked -p dhttp
 ```
 
 ### Rust client
 
 Call `dhttp::init()` once on a Tokio runtime that stays alive until the process
-exits. Load a named endpoint or call `dhttp::get` for an anonymous request. The local profile
+exits. For anonymous requests, import `ClientAction` and use
+`dhttp::ArcH3Endpoint::anonymous().get(url).await?`. The local profile
 `~/.dhttp/alice/ssl` contains `fullchain.crt`, `privkey.pem` (Unix mode `0400`)
 and `stapling.ocsp`. Use `DHTTP_HOME` to change the profile root, or
 `Endpoint::load_from_path(dir)` to infer the name from the profile directory.
