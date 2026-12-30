@@ -1,19 +1,7 @@
 use std::sync::Arc;
 
-use super::ArcH3Endpoint;
-use crate::{Endpoint, Error, Method, Read, Request, Response, Result, Scopes, Write};
-
-macro_rules! server_method {
-    ($name:ident, $method:ident) => {
-        fn $name<F, Fut>(&self, api: &str, handle: F) -> Result<()>
-        where
-            F: Fn(Request<Read>, Response<Write>) -> Fut + Send + Sync + 'static,
-            Fut: Future<Output = h3x::Result<()>> + Send + 'static,
-        {
-            self.route(Method::$method, api, handle)
-        }
-    };
-}
+use super::{ArcH3Endpoint, Router, router::server_method};
+use crate::{Endpoint, Method, Read, Request, Response, Result, Scopes, Write};
 
 /// Register HTTP handlers and start listening for incoming connections.
 /// When both traits are in scope, use `AsServer::get(&ep, path, handle)`
@@ -22,6 +10,13 @@ pub trait AsServer {
     /// Start or replace the listener. Scopes apply to incoming QUIC connections.
     /// Peers on outbound connections can already call registered HTTP routes.
     fn listen(&self, scopes: impl Into<Scopes> + Send) -> impl Future<Output = Result<()>> + Send;
+
+    /// Replace all routes and listen. Existing connections use the new routes on their next request.
+    fn serve(
+        &self,
+        scopes: impl Into<Scopes> + Send,
+        router: Router,
+    ) -> impl Future<Output = Result<()>> + Send;
 
     /// Register or replace a handler for this method. The longest matching path
     /// wins at a segment boundary. `/` matches last. No match returns 404.
@@ -46,25 +41,27 @@ impl AsServer for Arc<Endpoint> {
         ArcH3Endpoint::from(self.clone()).listen(scopes)
     }
 
+    async fn serve(&self, scopes: impl Into<Scopes> + Send, mut router: Router) -> Result<()> {
+        let endpoint = ArcH3Endpoint::from(self.clone());
+        let scopes = scopes.into();
+        let mut inner = endpoint.0.write().unwrap();
+        inner.listen(scopes, endpoint.accept_callback())?;
+        std::mem::swap(&mut inner.router, &mut router);
+        Ok(())
+    }
+
     fn route<F, Fut>(&self, method: Method, api: &str, handle: F) -> Result<()>
     where
         F: Fn(Request<Read>, Response<Write>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = h3x::Result<()>> + Send + 'static,
     {
-        if !api
-            .parse::<http::uri::PathAndQuery>()
-            .is_ok_and(|path| path.path() == api)
-        {
-            return Err(Error::InvalidRequest(
-                "expected a route path without a query".into(),
-            ));
-        }
         let endpoint = ArcH3Endpoint::from(self.clone());
-        let previous = endpoint.0.write().unwrap().router.insert(
-            method,
-            api,
-            Arc::new(move |req, res| Box::pin(handle(req, res))),
-        );
+        let previous = endpoint
+            .0
+            .write()
+            .unwrap()
+            .router
+            .insert(method, api, handle)?;
         drop(previous);
         Ok(())
     }
