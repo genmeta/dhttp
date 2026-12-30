@@ -5,7 +5,7 @@ use http::uri::Scheme;
 
 use super::ArcH3Endpoint;
 use crate::{
-    Endpoint, Error, H3ErrorCode, Method, Read, Request, Response, Result, Uri, Write, pool::Pool,
+    Endpoint, Error, H3ErrorCode, Method, Read, Request, Response, Result, Uri, Write, pool::Pools,
 };
 
 macro_rules! client_method {
@@ -85,9 +85,10 @@ impl ClientAction for ArcH3Endpoint {
             _ => host,
         };
 
+        let pools = Pools::global();
         let cached = {
             let _registered = self.registered()?;
-            Pool::lookup(name.as_deref(), &target)
+            pools.get_connection(name.as_deref(), &target)
         };
         let (local, remote, h3) = if let Some(connection) = cached {
             connection
@@ -99,7 +100,8 @@ impl ClientAction for ArcH3Endpoint {
                         .close(H3ErrorCode::NoError.into(), "endpoint dismissed"),
                 );
             })?;
-            let h3 = Pool::for_local(local.clone())
+            let h3 = pools
+                .get(local.clone())
                 .add(
                     &target,
                     quic.clone(),
