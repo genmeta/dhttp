@@ -36,13 +36,11 @@ on:
   public:
   pull_request:
     branches: ["main"]
-    types: [opened, reopened]
+    types: [assigned, opened, synchronize, reopened]
   pull_request_review:
     types: [edited, dismissed, submitted]
   pull_request_review_comment:
     types: [created, edited, deleted]
-  pull_request_target:
-    types: [assigned, opened, synchronize, reopened]
   push:
     branches: ["main"]
   registry_package:
