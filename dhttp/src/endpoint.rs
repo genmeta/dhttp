@@ -5,8 +5,7 @@ mod server;
 
 use std::{
     collections::HashMap,
-    io,
-    sync::{Arc, OnceLock, RwLock, RwLockReadGuard},
+    sync::{Arc, OnceLock, RwLock},
 };
 
 use derive_more::{Deref, DerefMut};
@@ -31,7 +30,6 @@ struct H3Endpoint {
     endpoint: ArcQuicEndpoint,
     settings: Settings,
     router: Router,
-    dismissed: bool,
 }
 
 /// Shared HTTP/3 configuration and routes for one local identity.
@@ -69,7 +67,6 @@ impl H3EndpointRegistry {
                     endpoint: ArcQuicEndpoint::from(identity),
                     settings: Settings::default(),
                     router: Router::default(),
-                    dismissed: false,
                 })))
             })
             .clone()
@@ -96,52 +93,30 @@ impl ArcH3Endpoint {
         self.0.write().unwrap().settings = settings;
     }
 
+    /// Unregister this endpoint and stop listening. Existing connections keep their routes.
     pub fn dismiss(self) {
-        let key = self
-            .0
-            .read()
-            .unwrap()
-            .name()
-            .map(|name| name.to_ascii_lowercase());
-        let router = {
-            let mut endpoints = H3EndpointRegistry::global().0.write().unwrap();
-            if !endpoints
-                .get(&key)
-                .is_some_and(|ep| Arc::ptr_eq(&ep.0, &self.0))
-            {
-                return;
-            }
-            endpoints.remove(&key);
-            let mut endpoint = self.0.write().unwrap();
-            endpoint.endpoint.clone().dismiss();
-            Pools::global().remove(key.as_deref());
-            endpoint.dismissed = true;
-            std::mem::take(&mut endpoint.router)
-        };
-        // Handler destructors may call back into the registry.
-        drop(router);
-    }
-
-    fn registered(&self) -> Result<RwLockReadGuard<'_, H3Endpoint>> {
-        let endpoint = self.0.read().unwrap();
-        if endpoint.dismissed {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "endpoint dismissed").into());
+        let quic = self.0.read().unwrap().endpoint.clone();
+        let key = quic.endpoint().map(|ep| ep.name().to_ascii_lowercase());
+        let mut endpoints = H3EndpointRegistry::global().0.write().unwrap();
+        if !endpoints
+            .get(&key)
+            .is_some_and(|ep| Arc::ptr_eq(&ep.0, &self.0))
+        {
+            return;
         }
-        Ok(endpoint)
+        endpoints.remove(&key);
+        quic.dismiss();
+        Pools::global().remove(key.as_deref());
     }
 
     pub fn listen(&self, scopes: impl Into<Scopes>) -> Result<()> {
         let owner = Arc::downgrade(&self.0);
-        let quic_endpoint = self.registered()?.endpoint.clone();
+        let quic_endpoint = self.0.read().unwrap().endpoint.clone();
         quic_endpoint.listen(scopes, move |(remote, local, quic)| {
             let Some(inner) = owner.upgrade() else {
                 return drop(quic.close(H3ErrorCode::NoError.into(), "endpoint dismissed"));
             };
-            let endpoint = ArcH3Endpoint(inner);
-            let Ok(registered) = endpoint.registered() else {
-                return drop(quic.close(H3ErrorCode::NoError.into(), "endpoint dismissed"));
-            };
-            let settings = registered.settings.clone();
+            let settings = inner.read().unwrap().settings.clone();
             let h3 = match &remote {
                 Some(peer) => Pools::global().get(Some(local.clone())).add(
                     &peer.name().to_ascii_lowercase(),
@@ -151,17 +126,15 @@ impl ArcH3Endpoint {
                 ),
                 None => H3Connection::new(quic.clone(), local.name(), settings),
             };
-            drop(registered);
             match h3 {
-                Ok(h3) => endpoint.serve(h3, local, remote),
+                Ok(h3) => ArcH3Endpoint(inner).serve(h3, local, remote),
                 Err(error) => drop(quic.close(error.code.into(), &error.reason)),
             }
         })?;
         Ok(())
     }
 
-    fn serve(&self, h3: H3Conn, local: LocalAuthority, remote: Option<RemoteAuthority>) {
-        let owner = Arc::downgrade(&self.0);
+    fn serve(self, h3: H3Conn, local: LocalAuthority, remote: Option<RemoteAuthority>) {
         tokio::spawn(async move {
             h3.listen(|req, mut res| async {
                 let uri = req.uri()?;
@@ -172,12 +145,8 @@ impl ArcH3Endpoint {
                     res.shutdown().await?;
                     return Ok(());
                 }
-                let rejected = || H3ErrorCode::RequestRejected.stream("endpoint dismissed");
-                let handle = {
-                    let endpoint = ArcH3Endpoint(owner.upgrade().ok_or_else(rejected)?);
-                    let registered = endpoint.registered().map_err(|_| rejected())?;
-                    registered.router.get(&req.method()?, uri.path())
-                };
+                let method = req.method()?;
+                let handle = self.0.read().unwrap().router.get(&method, uri.path());
                 let Some(handle) = handle else {
                     res.set_status(StatusCode::NOT_FOUND);
                     res.shutdown().await?;

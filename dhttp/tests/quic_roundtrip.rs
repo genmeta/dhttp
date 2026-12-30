@@ -161,8 +161,8 @@ async fn authenticated_and_anonymous_requests_over_udp() {
         body.clear();
         res.read_to_string(&mut body).await.unwrap();
         assert_eq!(body, "new handler");
-        // A stale clone cannot remove a new registration or route old streams to it.
-        let (mut delayed, stale_response) = server.get("https://alice~/back").await.unwrap();
+        // A stream opened before dismissal can still use the original endpoint.
+        let (mut delayed, mut response) = server.get("https://alice~/back").await.unwrap();
         let old = ArcH3Endpoint::from(alice.clone());
         old.clone().dismiss();
         let current = ArcH3Endpoint::from(alice.clone());
@@ -171,10 +171,17 @@ async fn authenticated_and_anonymous_requests_over_udp() {
             .unwrap();
         old.clone().dismiss();
         assert!(old.listen(Scope::Loopback).is_err());
-        assert!(old.get("https://server~:70000/stale").await.is_err());
         assert!(current.scopes().unwrap().contains(Scope::Loopback));
-        let _ = delayed.shutdown().await;
-        assert!(stale_response.head_ready().await.is_err());
+        delayed.shutdown().await.unwrap();
+        body.clear();
+        response.read_to_string(&mut body).await.unwrap();
+        assert_eq!(body, "new handler");
+
+        let (mut req, mut res) = old.get("https://server~:70000/stale").await.unwrap();
+        req.shutdown().await.unwrap();
+        body.clear();
+        res.read_to_string(&mut body).await.unwrap();
+        assert_eq!(body, "alice.dhttp.net /stale ");
 
         let (mut req, mut res) = ArcH3Endpoint::anonymous()
             .get("https://server~/anon")

@@ -117,13 +117,14 @@ async fn crossed_dials_keep_the_peer_with_its_connection() {
             })
             .unwrap();
         alice.listen(Scope::Loopback).await.unwrap();
-        // Old connections cannot dispatch to the new registration.
+        // Existing connections keep Alice's original routes.
         for (mut req, res) in [
             anonymous.get("https://alice~/anon").await.unwrap(),
             ClientAction::get(&bob, "https://alice~/new").await.unwrap(),
         ] {
-            let _ = req.shutdown().await;
-            assert!(matches!(res.head_ready().await, Err(H3Error::Stream(_))));
+            req.shutdown().await.unwrap();
+            res.head_ready().await.unwrap();
+            assert_eq!(res.status().unwrap(), StatusCode::OK);
         }
         assert!(pools.get_connection(None, alice_name).is_some());
         assert!(pools.get_connection(Some(bob_name), alice_name).is_some());
