@@ -6,45 +6,25 @@ use std::{
     time::Duration,
 };
 
-use dquic::{Dock, UdpSocket};
-use netwatcher::{AsyncWatch, Interface, Update, async_adapter::Tokio};
+use dquic::Dock;
+use netwatcher::{AsyncWatch, Update};
 use tokio::time::Instant;
 
 use super::{
     BindState, Network, NicAndIpClass, best_address, filter_eligible,
     ipv6::{self, Status},
     local_addr,
+    mdns::{mdns_join, mdns_leave},
 };
-use crate::Result;
 
 impl Network {
-    pub(crate) async fn launch_netio(self: &Arc<Self>) -> Result<AsyncWatch> {
-        let mut watcher =
-            netwatcher::watch_interfaces_async::<Tokio>().map_err(io::Error::other)?;
-        let initial = watcher.changed().await;
-        *self.ifindices.write().unwrap() = Self::indices(&initial.interfaces);
-
-        let dock = Dock::global();
-        let network = self.clone();
-        dock.with_socket_factory(Arc::new(move |addr| {
-            let index = network.ifindex(addr).unwrap_or(0);
-            UdpSocket::bind(addr, index)
-        }));
-        let network = self.clone();
-        dock.on_socket_closed(Arc::new(move |addr, cause| {
-            network.on_closed(addr, cause);
-        }));
-        self.apply(&initial);
-        Ok(watcher)
-    }
-
     pub(super) async fn watch_dog(self: Arc<Self>, mut watcher: AsyncWatch) {
         loop {
             self.apply(&watcher.changed().await);
         }
     }
 
-    fn ifindex(&self, addr: SocketAddr) -> Option<u32> {
+    pub(super) fn ifindex(&self, addr: SocketAddr) -> Option<u32> {
         let scope = match addr {
             SocketAddr::V6(a) => a.scope_id(),
             SocketAddr::V4(_) => 0,
@@ -54,19 +34,6 @@ impl Network {
             .unwrap()
             .get(&local_addr(scope, addr.ip()))
             .copied()
-    }
-
-    fn indices(interfaces: &HashMap<u32, Interface>) -> HashMap<SocketAddr, u32> {
-        let mut indices = HashMap::new();
-        for nic in interfaces.values() {
-            for record in &nic.ips {
-                let index = indices
-                    .entry(local_addr(nic.index, record.ip))
-                    .or_insert(nic.index);
-                *index = (*index).min(nic.index);
-            }
-        }
-        indices
     }
 
     pub(crate) fn apply(self: &Arc<Self>, update: &Update) {
@@ -137,7 +104,7 @@ impl Network {
             if next == current {
                 continue;
             }
-            let replacement = next.and_then(|ip| self.try_bind(key, ip));
+            let replacement = next.and_then(|ip| Self::try_bind(key, ip));
             if next.is_some()
                 && replacement.is_none()
                 && let Some(BindState::Living { socket, .. }) = bindings.get(&key)
@@ -149,7 +116,7 @@ impl Network {
                 continue;
             }
             if let Some(BindState::Living { socket, .. }) = bindings.remove(&key) {
-                self.sync_mdns(&socket, false);
+                mdns_leave(&socket);
             }
             if let Some(ip) = next {
                 bindings.insert(key, replacement.unwrap_or_else(|| self.revive(key, ip)));
@@ -157,7 +124,7 @@ impl Network {
         }
     }
 
-    fn on_closed(self: &Arc<Self>, addr: SocketAddr, cause: io::Error) {
+    pub(super) fn on_closed(self: &Arc<Self>, addr: SocketAddr, cause: io::Error) {
         let mut bindings = self.bindings.lock().unwrap();
         let Some(index) = self.ifindex(addr) else {
             return;
@@ -170,11 +137,11 @@ impl Network {
             return;
         }
         tracing::warn!(%addr, %cause, uptime = ?created_at.elapsed(), "UDP socket closed");
-        self.sync_mdns(socket, false);
+        mdns_leave(socket);
         bindings.insert(key, self.revive(key, addr.ip()));
     }
 
-    fn try_bind(self: &Arc<Self>, key: NicAndIpClass, ip: IpAddr) -> Option<BindState> {
+    fn try_bind(key: NicAndIpClass, ip: IpAddr) -> Option<BindState> {
         let addr = match key {
             NicAndIpClass::Lla(index) => local_addr(index, ip),
             _ => SocketAddr::new(ip, 0),
@@ -183,7 +150,7 @@ impl Network {
             .use_socket(addr)
             .inspect_err(|e| tracing::warn!(%ip, "cannot bind UDP socket: {e}"))
             .ok()?;
-        self.sync_mdns(&socket, true);
+        mdns_join(&socket);
         Some(BindState::Living {
             socket,
             created_at: Instant::now(),
@@ -205,7 +172,7 @@ impl Network {
                 ) {
                     return;
                 }
-                if let Some(live) = network.try_bind(key, ip) {
+                if let Some(live) = Self::try_bind(key, ip) {
                     bindings.insert(key, live);
                     return;
                 }
