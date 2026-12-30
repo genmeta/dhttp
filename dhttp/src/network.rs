@@ -1,7 +1,6 @@
 mod boot;
 mod filter;
 pub(crate) mod ipv6;
-mod mdns;
 mod watch;
 
 use std::{
