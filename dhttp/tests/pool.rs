@@ -47,8 +47,8 @@ async fn crossed_dials_keep_the_peer_with_its_connection() {
     tokio::time::timeout(Duration::from_secs(10), async {
         // Both peers start dialing before the current-thread executor can complete a handshake.
         let (a, b) = tokio::try_join!(
-            ClientAction::get(&alice, "https://bob~/"),
-            ClientAction::get(&bob, "https://alice~/")
+            AsClient::get(&alice, "https://bob~/"),
+            AsClient::get(&bob, "https://alice~/")
         )
         .unwrap();
         let a_key = a.0.extension::<LocalAuthority>().unwrap();
@@ -84,7 +84,7 @@ async fn crossed_dials_keep_the_peer_with_its_connection() {
                 res.head_ready().await.unwrap();
             }
             let (chosen, identity) = peers.get(target, preferred).unwrap();
-            let (mut req, res) = ClientAction::get(owner, format!("https://{target}/selected"))
+            let (mut req, res) = AsClient::get(owner, format!("https://{target}/selected"))
                 .await
                 .unwrap();
             let remote = res.extension::<RemoteAuthority>().unwrap().unwrap();
@@ -120,7 +120,7 @@ async fn crossed_dials_keep_the_peer_with_its_connection() {
         // Existing connections keep Alice's original routes.
         for (mut req, res) in [
             anonymous.get("https://alice~/anon").await.unwrap(),
-            ClientAction::get(&bob, "https://alice~/new").await.unwrap(),
+            AsClient::get(&bob, "https://alice~/new").await.unwrap(),
         ] {
             req.shutdown().await.unwrap();
             res.head_ready().await.unwrap();
@@ -135,7 +135,7 @@ async fn crossed_dials_keep_the_peer_with_its_connection() {
         let anonymous = ArcH3Endpoint::anonymous();
         for (mut req, res) in [
             anonymous.get("https://alice~/anon").await.unwrap(),
-            ClientAction::get(&bob, "https://alice~/new").await.unwrap(),
+            AsClient::get(&bob, "https://alice~/new").await.unwrap(),
         ] {
             req.shutdown().await.unwrap();
             res.head_ready().await.unwrap();

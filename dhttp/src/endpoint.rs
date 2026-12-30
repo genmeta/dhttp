@@ -13,10 +13,10 @@ use dquic::{ArcQuicEndpoint, ddns::DhttpNameExt};
 use h3x::H3Connection;
 use tokio::io::AsyncWriteExt;
 
-pub use client::ClientAction;
+pub use client::AsClient;
 pub use load::Load;
 use router::Router;
-pub use server::ServerAction;
+pub use server::AsServer;
 
 use crate::{
     Endpoint, H3ErrorCode, LocalAuthority, RemoteAuthority, Result, Scopes, Settings, StatusCode,

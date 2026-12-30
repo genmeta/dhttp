@@ -1,7 +1,7 @@
 mod support;
 
 use dhttp::{
-    ArcH3Endpoint, ClientAction, Endpoint, H3EndpointRegistry, Load, LocalAuthority, Read,
+    ArcH3Endpoint, AsClient, Endpoint, H3EndpointRegistry, Load, LocalAuthority, Read,
     RemoteAuthority, Request, Response, Scope, Shortcut, Write,
 };
 use dquic::{CertificateDer, Dock, RootCerts, dbasis::EndpointAddr, qtls::PemObject};
@@ -48,7 +48,7 @@ async fn authenticated_and_anonymous_requests_over_udp() {
     }
     let callback = std::sync::Arc::new(());
     let alive = std::sync::Arc::downgrade(&callback);
-    dhttp::ServerAction::get(&alice, "/back", move |req, mut res| {
+    dhttp::AsServer::get(&alice, "/back", move |req, mut res| {
         let _keep = &callback;
         async move {
             assert_eq!(
@@ -84,9 +84,9 @@ async fn authenticated_and_anonymous_requests_over_udp() {
         res.shutdown().await?;
         Ok(())
     }
-    dhttp::ServerAction::get(&server, "/", echo).unwrap();
-    dhttp::ServerAction::post(&server, "/", echo).unwrap();
-    dhttp::ServerAction::listen(&server, Scope::Loopback)
+    dhttp::AsServer::get(&server, "/", echo).unwrap();
+    dhttp::AsServer::post(&server, "/", echo).unwrap();
+    dhttp::AsServer::listen(&server, Scope::Loopback)
         .await
         .unwrap();
     assert!(
@@ -146,10 +146,10 @@ async fn authenticated_and_anonymous_requests_over_udp() {
         res.read_to_string(&mut body).await.unwrap();
         assert_eq!(body, "reverse");
         // A reverse request on our outbound connection is independent of our listener scopes.
-        dhttp::ServerAction::listen(&alice, Scope::Internal)
+        dhttp::AsServer::listen(&alice, Scope::Internal)
             .await
             .unwrap();
-        dhttp::ServerAction::get(&alice, "/back", |_, mut res| async move {
+        dhttp::AsServer::get(&alice, "/back", |_, mut res| async move {
             res.write_all(b"new handler").await?;
             res.shutdown().await?;
             Ok(())
@@ -166,7 +166,7 @@ async fn authenticated_and_anonymous_requests_over_udp() {
         let old = ArcH3Endpoint::from(alice.clone());
         old.clone().dismiss();
         let current = ArcH3Endpoint::from(alice.clone());
-        dhttp::ServerAction::listen(&alice, Scope::Loopback)
+        dhttp::AsServer::listen(&alice, Scope::Loopback)
             .await
             .unwrap();
         old.clone().dismiss();

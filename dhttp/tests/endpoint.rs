@@ -1,6 +1,6 @@
 use std::{io, path::Path};
 
-use dhttp::{ArcH3Endpoint, ClientAction, DhttpNameExt, Endpoint, Error, Load};
+use dhttp::{ArcH3Endpoint, AsClient, DhttpNameExt, Endpoint, Error, Load};
 
 #[test]
 fn names_must_be_concrete_and_cannot_escape_the_profile_directory() {

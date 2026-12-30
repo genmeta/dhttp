@@ -18,7 +18,7 @@ macro_rules! client_method {
 }
 
 /// Open request streams. Write, flush or shut down the request to send headers.
-pub trait ClientAction {
+pub trait AsClient {
     fn execute(
         &self,
         method: Method,
@@ -36,7 +36,7 @@ pub trait ClientAction {
     client_method!(query, QUERY);
 }
 
-impl ClientAction for Arc<Endpoint> {
+impl AsClient for Arc<Endpoint> {
     async fn execute(
         &self,
         method: Method,
@@ -46,7 +46,7 @@ impl ClientAction for Arc<Endpoint> {
     }
 }
 
-impl ClientAction for ArcH3Endpoint {
+impl AsClient for ArcH3Endpoint {
     async fn execute(
         &self,
         method: Method,
