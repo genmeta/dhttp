@@ -3,8 +3,9 @@
 pub mod implementation;
 pub use implementation::*;
 
-use netwatcher::{Interface, IpRecord};
-use std::net::IpAddr;
+use dquic::{Dock, RootCerts};
+use netwatcher::{Interface, InterfaceDiff, IpRecord, UpdateDiff};
+use std::{collections::HashMap, net::IpAddr, sync::Arc};
 
 fn selected(name: &str, records: &[&str]) -> Vec<IpAddr> {
     let nic = Interface {
@@ -77,4 +78,68 @@ fn keep_dual_stack_unicast_and_loopback_only() {
         ),
         expected
     );
+}
+
+#[tokio::test]
+async fn interface_changes_update_the_factory_and_only_rebind_affected_addresses() {
+    RootCerts::set([CertificateDer::from(DHTTP_ROOT_CA_DER)]).unwrap();
+    NameServices::global().unwrap();
+    let network = Arc::new(network::Network::default());
+    let _watcher = network.launch_netio().await.unwrap();
+    let dock = Dock::global();
+    let ip = "127.0.0.1".parse::<IpAddr>().unwrap();
+    let probe = || {
+        dock.ephemeral_socket((ip, 0).into())
+            .unwrap()
+            .socket()
+            .ifindex()
+    };
+    let addresses = ArcAddrBook::global().watch_endpoints();
+    let binding = || {
+        addresses.borrow().iter().find_map(|ep| match ep {
+            dquic::dbasis::EndpointAddr::Direct { addr } if addr.ip() == ip => {
+                dock.find_socket(*addr)
+            }
+            _ => None,
+        })
+    };
+    let old = binding().unwrap();
+    let index = old.ifindex();
+    let mut nic = netwatcher::list_interfaces()
+        .unwrap()
+        .remove(&index)
+        .unwrap();
+    nic.ips.retain(|record| record.ip == ip);
+    let mut other = nic.clone();
+    other.index += 1;
+    let mut interfaces = HashMap::from([(index, nic), (other.index, other.clone())]);
+    let mut diff = UpdateDiff::default();
+    diff.added.insert(other.index, other);
+    network.apply(&interfaces, Some(&diff));
+    assert!(Arc::ptr_eq(&old, &binding().unwrap()));
+    assert_eq!(probe(), index);
+
+    interfaces.get_mut(&index).unwrap().name = "docker0".into();
+    let mut diff = UpdateDiff::default();
+    diff.modified.insert(
+        index,
+        InterfaceDiff {
+            name_changed: true,
+            ..Default::default()
+        },
+    );
+    network.apply(&interfaces, Some(&diff));
+    let new = binding().unwrap();
+    assert!(dock.find_socket(old.address()).is_none());
+    assert_eq!(new.ifindex(), index + 1);
+    assert_eq!(probe(), index + 1);
+
+    let mut diff = UpdateDiff::default();
+    let other = interfaces.get_mut(&(index + 1)).unwrap();
+    diff.modified.entry(other.index).or_default().addrs_removed = std::mem::take(&mut other.ips);
+    network.apply(&interfaces, Some(&diff));
+    assert!(binding().is_none());
+    assert_eq!(probe(), index);
+    network.apply(&HashMap::new(), None);
+    assert_eq!(probe(), 0);
 }

@@ -16,6 +16,11 @@ async fn authenticated_and_anonymous_requests_over_udp() {
         root,
         &[("server", "server.dhttp.net"), ("alice", "alice.dhttp.net")],
     );
+    assert!(dhttp::load_from(&root.join("alice")).await.is_err());
+    assert!(matches!(
+        RootCerts::certificates(),
+        Err(dquic::qtls::TlsConfigError::RootCertsNotSet)
+    ));
     RootCerts::set([
         CertificateDer::from_pem_slice(&fs::read(root.join("ca.crt")).unwrap()).unwrap(),
     ])

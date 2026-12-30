@@ -10,7 +10,7 @@
 
 - 适配上游 `qdns` 的查询和发布接口，替换指向旧 `qresolve` 的路径依赖，核对 SDK 的显式 peers、系统解析和 H3 DNS 自举。STUN 节点按地址族交给 `bootstrap4/6`。本地绑定可先收发，Dock 取得同族 agent 后在原 socket 上启动探测。公网状态以实际发现的映射为准，首探失败后的恢复仍需单独验证。[qdns](../../dquic/qdns/src/lib.rs) · [Dock](../../dquic/qprotocol/src/dock.rs)
 - 去掉 dhttp 对已撤回接口 `ConnectionSet`、`track_connections`、`close_reason`、`SocketBinding`、`bind_interface` 和 `on_socket_error` 的依赖。每个进程的 `DhttpNetwork` 持有一个长期使用的 `h3x::Pool`。前台、电源和网卡事件共用网卡维护任务；迁移已有 `restart_after_wake()` 调用者到增量刷新入口，并更新原本期待上传中断的测试。[当前 dhttp 实现](../dhttp/src/network.rs)
-- dhttp 从 netwatcher 快照选择地址，通过 `with_socket_factory` 为每次 `use_socket` 传入对应的 ifindex。同一 IP 出现在多个网卡时，每个绑定使用各自的 ifindex。打洞临时 socket 继续使用系统选路。
+- `Network` 从 netwatcher 快照维护所有本地 IP 到 ifindex 的映射。Dock 的常驻和临时 socket 都按本地 IP 查询网卡，查不到时由系统选路。同一 IP 属于多张网卡时，优先选取通过过滤的最小 ifindex，每个 IP 只保留一个常驻绑定。
 
 ## 2. 一次回前台如何处理
 
