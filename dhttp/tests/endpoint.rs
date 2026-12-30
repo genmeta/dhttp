@@ -1,9 +1,9 @@
-use dhttp::{Error, normalize};
+use dhttp::{DhttpNameExt, Error};
 
 #[test]
 fn names_must_be_concrete_and_cannot_escape_the_profile_directory() {
     for name in ["alice", "Alice~", "ALICE.dhttp.net"] {
-        assert_eq!(normalize(name).as_deref(), Some("alice.dhttp.net"));
+        assert_eq!(name.full_name().as_deref(), Some("alice.dhttp.net"));
     }
     for name in [
         "",
@@ -17,7 +17,7 @@ fn names_must_be_concrete_and_cannot_escape_the_profile_directory() {
         "name.",
         "name\\path",
     ] {
-        assert!(normalize(name).is_none(), "{name}");
+        assert!(name.full_name().is_none(), "{name}");
     }
 }
 

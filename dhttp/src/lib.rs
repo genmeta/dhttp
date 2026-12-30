@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 pub use dquic::{
     ArcAddrBook, CertificateDer, Endpoint, LocalAuthority, NameServices, RemoteAuthority, Scope,
-    Scopes,
+    Scopes, ddns::DhttpNameExt,
 };
 pub use h3x::{
     Body, BoxError, CancelStream, H3Error, H3ErrorCode, Read, ReadRequest, ReadResponse, Request,
@@ -21,7 +21,7 @@ pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 #[cfg(target_os = "android")]
 pub use netwatcher::set_android_context;
 
-pub use endpoint::{ArcH3Endpoint, H3EndpointRegistry, execute, get, load_from, normalize};
+pub use endpoint::{ArcH3Endpoint, H3EndpointRegistry, execute, get, load_from};
 pub use error::{Error, Result};
 pub use shortcut::Shortcut;
 
