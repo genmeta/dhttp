@@ -34,6 +34,10 @@ async fn init_reuses_bindings_and_recycling_retries_failed_sockets() {
     assert_ne!(old.ifindex(), 0);
     assert_eq!(probe.socket().ifindex(), old.ifindex());
     dock.recycle(old.address(), io::ErrorKind::ConnectionReset.into());
+    // No bind happens on the send/receive path or during the recovery delay.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(sockets().len(), initial.len() - 1);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     let after = sockets();
     assert_eq!(initial.len(), after.len());
     assert!(after.iter().any(|s| s.ifindex() == old.ifindex()
@@ -43,7 +47,7 @@ async fn init_reuses_bindings_and_recycling_retries_failed_sockets() {
         assert!(Arc::ptr_eq(s, &dock.find_socket(s.address()).unwrap()));
     }
 
-    // Fail the immediate rebind and the first retry without changing the interface list.
+    // Fail twice without changing the interface list.
     let ip = old.address().ip();
     let index = old.ifindex();
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -56,10 +60,13 @@ async fn init_reuses_bindings_and_recycling_retries_failed_sockets() {
     }));
     let current = after.iter().find(|s| s.address().ip() == ip).unwrap();
     dock.recycle(current.address(), io::ErrorKind::ConnectionReset.into());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(attempts.load(Ordering::Relaxed), 0);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     assert_eq!(attempts.load(Ordering::Relaxed), 1);
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(attempts.load(Ordering::Relaxed), 2);
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
     let recovered = sockets()
         .into_iter()
         .find(|s| s.address().ip() == ip)
