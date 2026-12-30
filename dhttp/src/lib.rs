@@ -3,7 +3,6 @@ pub(crate) mod endpoint;
 mod error;
 pub(crate) mod network;
 pub(crate) mod pool;
-pub(crate) mod router;
 pub(crate) mod shortcut;
 
 pub use dquic::{
