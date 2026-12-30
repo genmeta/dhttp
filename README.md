@@ -178,9 +178,9 @@ Rust CI checks Linux GNU/musl, macOS and Windows, plus iOS device/simulator and
 four Android ABIs. Cross-compilation checks do not replace mobile device
 validation. Android applications need `INTERNET` and `ACCESS_NETWORK_STATE`;
 embedders that do not initialize `ndk-context` must call
-`dhttp::set_android_context` before network initialization. Call
-`dhttp::refresh().await` when a mobile app resumes to refresh
-its interface bindings. On system wake, the same incremental refresh preserves healthy sockets and streams.
+`dhttp::set_android_context` before network initialization. DHTTP tracks
+interface changes and retries failed UDP bindings and mDNS membership changes
+automatically. Applications can resume without calling a network refresh API.
 
 ```sh
 cargo test --locked --workspace --all-features -- --test-threads=1
