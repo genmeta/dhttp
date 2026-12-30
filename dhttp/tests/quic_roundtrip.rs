@@ -188,10 +188,9 @@ async fn authenticated_and_anonymous_requests_over_udp() {
             .get(Some(server.name()))
             .is_none()
     );
-    dhttp::shutdown().await.unwrap();
     assert!(
         H3EndpointRegistry::global()
             .get(Some(alice.name()))
-            .is_none()
+            .is_some()
     );
 }

@@ -13,16 +13,15 @@ use dquic::{
 };
 use futures::StreamExt;
 use netwatcher::{AsyncWatch, Interface, UpdateDiff, async_adapter::Tokio};
-use tokio::{sync::OnceCell, task::JoinSet};
+use tokio::sync::OnceCell;
 
-use crate::{CertificateDer, DHTTP_ROOT_CA_DER, H3EndpointRegistry, Result};
+use crate::{CertificateDer, DHTTP_ROOT_CA_DER, Result};
 
 #[derive(Default)]
 pub(crate) struct Network {
     // Dock calls the factory synchronously while we hold the bindings lock.
     ifindices: RwLock<HashMap<IpAddr, u32>>,
     bindings: Mutex<Bindings>,
-    tasks: Mutex<JoinSet<()>>,
 }
 
 #[derive(Default)]
@@ -34,26 +33,21 @@ struct Bindings {
 }
 
 impl Network {
-    pub(crate) async fn global(init: bool) -> Result<Option<&'static Arc<Self>>> {
+    pub(crate) async fn global() -> Result<&'static Arc<Self>> {
         static NETWORK: OnceCell<Arc<Network>> = OnceCell::const_new();
-        if !init {
-            return Ok(NETWORK.get());
-        }
         NETWORK
             .get_or_try_init(|| async {
                 Self::install_root_certs()?;
                 let services = NameServices::global()?;
+                tokio::spawn(Self::bootstrap(services, Family::V4));
+                tokio::spawn(Self::bootstrap(services, Family::V6));
+
                 let network = Arc::new(Self::default());
                 let watcher = network.launch_netio().await?;
-                let mut tasks = network.tasks.lock().unwrap();
-                tasks.spawn(network.clone().watch_dog(watcher));
-                tasks.spawn(Self::bootstrap(services, Family::V4));
-                tasks.spawn(Self::bootstrap(services, Family::V6));
-                drop(tasks);
+                tokio::spawn(network.clone().watch_dog(watcher));
                 Ok(network)
             })
             .await
-            .map(Some)
     }
 
     fn install_root_certs() -> Result<()> {
@@ -215,14 +209,6 @@ impl Network {
                 }
             });
         }
-    }
-
-    pub(crate) async fn shutdown(self: &Arc<Self>) {
-        let mut tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
-        tasks.shutdown().await;
-        H3EndpointRegistry::global().clear();
-        Dock::global().on_socket_closed(Arc::new(|_, _| {}));
-        self.apply(&HashMap::new(), None);
     }
 }
 

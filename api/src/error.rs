@@ -101,7 +101,6 @@ impl From<dhttp::Error> for Error {
         }
         let code = match &cause {
             Core::InvalidRequest(_) => ErrorCode::InvalidArgument,
-            Core::Stopped => ErrorCode::Closed,
             Core::Tls(_) | Core::Identity(_) => ErrorCode::Identity,
             Core::NetworkNotInitialized | Core::Quic(_) => ErrorCode::Network,
             Core::Http3(_) => ErrorCode::Protocol,
