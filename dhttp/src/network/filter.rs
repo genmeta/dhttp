@@ -26,6 +26,15 @@ pub(crate) fn filter_eligible(nic: &Interface) -> impl Iterator<Item = IpAddr> {
 }
 
 fn skip_interface(nic: &Interface) -> bool {
+    // Explicit names take precedence over both automatic exclusions and DHTTP_NIC_NAMES.
+    if std::env::var("DHTTP_ACTIVE_INTERFACES").is_ok_and(|list| {
+        list.split([',', '\n'])
+            .map(str::trim)
+            .any(|name| !name.is_empty() && name == nic.name)
+    }) {
+        return false;
+    }
+
     let name = nic.name.to_ascii_lowercase();
     let virtual_device = [
         "docker",

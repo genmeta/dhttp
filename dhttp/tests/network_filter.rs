@@ -51,6 +51,34 @@ fn exclude_host_only_and_container_interfaces_before_binding_either_family() {
 }
 
 #[test]
+fn active_interfaces_override_exclusions_by_name() {
+    const ACTIVE: &str = " docker0, Thunderbolt Bridge \r\ntun0\n, ";
+    // Isolate the environment from other tests that enumerate interfaces.
+    if std::env::var("DHTTP_ACTIVE_INTERFACES").as_deref() != Ok(ACTIVE) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "active_interfaces_override_exclusions_by_name"])
+            .env("DHTTP_ACTIVE_INTERFACES", ACTIVE)
+            .env("DHTTP_NIC_NAMES", "eth0,docker01")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+
+    let ips = ["192.168.42.2", "fd00::2"];
+    let expected = ips.map(|ip| ip.parse::<IpAddr>().unwrap());
+    for name in ["docker0", "Thunderbolt Bridge", "eth0"] {
+        assert_eq!(selected(name, &ips), expected, "{name}");
+    }
+    assert_eq!(
+        selected("tun0", &["198.19.0.1", "fd00::2", "0.0.0.0", "ff02::fb"]),
+        ["198.19.0.1", "fd00::2"].map(|ip| ip.parse::<IpAddr>().unwrap())
+    );
+    assert!(selected("docker01", &ips).is_empty());
+    assert!(selected("eth1", &ips).is_empty());
+}
+
+#[test]
 fn keep_dual_stack_unicast_and_loopback_only() {
     let expected = ["192.168.1.2", "fd00::2", "127.0.0.1", "::1", "fe80::1"]
         .map(|ip| ip.parse::<IpAddr>().unwrap());
