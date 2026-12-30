@@ -6,7 +6,10 @@ use std::{
     time::Duration,
 };
 
-use dquic::Dock;
+use dquic::{
+    Dock, NameServices,
+    dbasis::{EndpointAddr, Scope},
+};
 use netwatcher::{AsyncWatch, Update};
 use tokio::time::Instant;
 
@@ -14,7 +17,6 @@ use super::{
     BindState, Network, NicAndIpClass, best_address, filter_eligible,
     ipv6::{self, Status},
     local_addr,
-    mdns::{mdns_join, mdns_leave},
 };
 
 impl Network {
@@ -115,8 +117,12 @@ impl Network {
                 // Keep the working socket if upgrading to a better address failed.
                 continue;
             }
-            if let Some(BindState::Living { socket, .. }) = bindings.remove(&key) {
-                mdns_leave(&socket);
+            if let Some(BindState::Living { socket, .. }) = bindings.remove(&key)
+                && EndpointAddr::direct(socket.address()).scope() == Some(Scope::Internal)
+                && let Err(e) = NameServices::global()
+                    .and_then(|ns| ns.mdns().leave(socket.ifindex(), socket.address().ip()))
+            {
+                tracing::warn!(index = socket.ifindex(), ip = %socket.address().ip(), "cannot leave mDNS: {e}");
             }
             if let Some(ip) = next {
                 bindings.insert(key, replacement.unwrap_or_else(|| self.revive(key, ip)));
@@ -137,7 +143,12 @@ impl Network {
             return;
         }
         tracing::warn!(%addr, %cause, uptime = ?created_at.elapsed(), "UDP socket closed");
-        mdns_leave(socket);
+        if EndpointAddr::direct(addr).scope() == Some(Scope::Internal)
+            && let Err(e) =
+                NameServices::global().and_then(|ns| ns.mdns().leave(socket.ifindex(), addr.ip()))
+        {
+            tracing::warn!(index = socket.ifindex(), ip = %addr.ip(), "cannot leave mDNS: {e}");
+        }
         bindings.insert(key, self.revive(key, addr.ip()));
     }
 
@@ -150,7 +161,13 @@ impl Network {
             .use_socket(addr)
             .inspect_err(|e| tracing::warn!(%ip, "cannot bind UDP socket: {e}"))
             .ok()?;
-        mdns_join(&socket);
+        let addr = socket.address();
+        if EndpointAddr::direct(addr).scope() == Some(Scope::Internal)
+            && let Err(e) =
+                NameServices::global().and_then(|ns| ns.mdns().join(socket.ifindex(), addr.ip()))
+        {
+            tracing::warn!(index = socket.ifindex(), ip = %addr.ip(), "cannot join mDNS: {e}");
+        }
         Some(BindState::Living {
             socket,
             created_at: Instant::now(),
