@@ -1,8 +1,8 @@
 mod support;
 
 use dhttp::{
-    ArcH3Endpoint, ClientAction, Endpoint, H3EndpointRegistry, Load, Scope, ServerAction, Settings,
-    StatusCode,
+    ArcH3Endpoint, ClientAction, Endpoint, H3EndpointRegistry, Load, Method, Scope, ServerAction,
+    Settings, StatusCode,
 };
 use dquic::{CertificateDer, Dock, RootCerts, dbasis::EndpointAddr, qtls::PemObject};
 use std::{fs, time::Duration};
@@ -63,17 +63,39 @@ async fn routes_are_live_but_settings_are_per_connection() {
     assert!(endpoint.scopes().unwrap().contains(Scope::Loopback));
 
     tokio::time::timeout(Duration::from_secs(10), async {
-        for (method, expected) in [(dhttp::Method::GET, "get"), (dhttp::Method::POST, "post")] {
+        let (mut req, res) = anonymous.get("https://bob~/missing").await.unwrap();
+        req.shutdown().await.unwrap();
+        res.head_ready().await.unwrap();
+        assert_eq!(res.status().unwrap(), StatusCode::NOT_FOUND);
+
+        for path in ["/item/detail", "/item/files/", "/"] {
+            ServerAction::get(&bob, path, move |_, mut res| async move {
+                res.write_all(path.as_bytes()).await?;
+                res.shutdown().await?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        for (method, path, expected) in [
+            (Method::GET, "/item?q=1", "get"),
+            (Method::POST, "/item?q=1", "post"),
+            (Method::GET, "/item/detail/a/b?q=1", "/item/detail"),
+            (Method::GET, "/item/files/a", "/item/files/"),
+            (Method::GET, "/item/other/a", "get"),
+            (Method::POST, "/item/detail/a", "post"),
+            (Method::GET, "/items", "/"),
+            (Method::GET, "/missing?q=1", "/"),
+        ] {
             let (mut req, mut res) = anonymous
-                .execute(method, "https://bob~/item?q=1")
+                .execute(method, format!("https://bob~{path}"))
                 .await
                 .unwrap();
             req.shutdown().await.unwrap();
             let mut body = String::new();
             res.read_to_string(&mut body).await.unwrap();
-            assert_eq!(body, expected);
+            assert_eq!(body, expected, "{path}");
         }
-        let (mut req, res) = anonymous.get("https://bob~/missing").await.unwrap();
+        let (mut req, res) = anonymous.post("https://bob~/missing").await.unwrap();
         req.shutdown().await.unwrap();
         res.head_ready().await.unwrap();
         assert_eq!(res.status().unwrap(), StatusCode::NOT_FOUND);

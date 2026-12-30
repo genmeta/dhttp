@@ -112,7 +112,7 @@ impl ArcH3Endpoint {
             let mut endpoint = self.0.write().unwrap();
             endpoint.endpoint.clone().dismiss();
             Pools::global().remove(key.as_deref());
-            endpoint.router.close()
+            endpoint.router.clean()
         };
         // Handler destructors may call back into the registry.
         drop(router);

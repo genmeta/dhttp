@@ -1,8 +1,8 @@
 mod support;
 
 use dhttp::{
-    ArcH3Endpoint, ClientAction, Endpoint, H3EndpointRegistry, Load, LocalAuthority,
-    RemoteAuthority, Scope, Shortcut,
+    ArcH3Endpoint, ClientAction, Endpoint, H3EndpointRegistry, Load, LocalAuthority, Read,
+    RemoteAuthority, Request, Response, Scope, Shortcut, Write,
 };
 use dquic::{CertificateDer, Dock, RootCerts, dbasis::EndpointAddr, qtls::PemObject};
 use std::{fs, time::Duration};
@@ -65,7 +65,7 @@ async fn authenticated_and_anonymous_requests_over_udp() {
         }
     })
     .unwrap();
-    dhttp::ServerAction::fallback(&server, |mut req, mut res| async move {
+    async fn echo(mut req: Request<Read>, mut res: Response<Write>) -> h3x::Result<()> {
         assert!(req.extension::<LocalAuthority>()?.is_none());
         assert!(res.extension::<RemoteAuthority>()?.is_none());
         assert_eq!(
@@ -83,8 +83,9 @@ async fn authenticated_and_anonymous_requests_over_udp() {
         res.write_all(message.as_bytes()).await?;
         res.shutdown().await?;
         Ok(())
-    })
-    .unwrap();
+    }
+    dhttp::ServerAction::get(&server, "/", echo).unwrap();
+    dhttp::ServerAction::post(&server, "/", echo).unwrap();
     dhttp::ServerAction::listen(&server, Scope::Loopback)
         .await
         .unwrap();

@@ -23,14 +23,9 @@ pub trait ServerAction {
     /// Peers on outbound connections can already call registered HTTP routes.
     fn listen(&self, scopes: impl Into<Scopes> + Send) -> impl Future<Output = Result<()>> + Send;
 
-    /// Register or replace the handler for an exact method and path.
+    /// Register or replace a handler for this method. The longest matching path
+    /// wins at a segment boundary. `/` matches last. No match returns 404.
     fn route<F, Fut>(&self, method: Method, api: &str, handle: F) -> Result<()>
-    where
-        F: Fn(Request<Read>, Response<Write>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = h3x::Result<()>> + Send + 'static;
-
-    /// Handle requests that do not match any registered method and path.
-    fn fallback<F, Fut>(&self, handle: F) -> Result<()>
     where
         F: Fn(Request<Read>, Response<Write>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = h3x::Result<()>> + Send + 'static;
@@ -70,23 +65,6 @@ impl ServerAction for Arc<Endpoint> {
             api,
             Arc::new(move |req, res| Box::pin(handle(req, res))),
         );
-        drop(previous);
-        Ok(())
-    }
-
-    fn fallback<F, Fut>(&self, handle: F) -> Result<()>
-    where
-        F: Fn(Request<Read>, Response<Write>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = h3x::Result<()>> + Send + 'static,
-    {
-        let endpoint = ArcH3Endpoint::from(self.clone());
-        let previous = endpoint
-            .0
-            .write()
-            .unwrap()
-            .router
-            .fallback
-            .replace(Arc::new(move |req, res| Box::pin(handle(req, res))));
         drop(previous);
         Ok(())
     }
