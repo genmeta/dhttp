@@ -19,6 +19,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Test interface bindings and network lifecycle
+        env:
+          DHTTP_ROOT_CA_PEM: ${{ secrets.DHTTP_ROOT_CA_PEM }}
         run: cargo test --locked -p dhttp --lib --test network_lifecycle -- --test-threads=1
 
   musl:
@@ -36,6 +38,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install --assume-yes --no-install-recommends musl-tools
       - name: Test interface bindings and network lifecycle with musl
+        env:
+          DHTTP_ROOT_CA_PEM: ${{ secrets.DHTTP_ROOT_CA_PEM }}
         run: cargo test --locked -p dhttp --target x86_64-unknown-linux-musl --lib --test network_lifecycle -- --test-threads=1
 
   ios:
@@ -50,6 +54,8 @@ jobs:
         with:
           target: ${{ matrix.target }}
       - name: Check iOS device and simulator builds
+        env:
+          DHTTP_ROOT_CA_PEM: ${{ secrets.DHTTP_ROOT_CA_PEM }}
         run: cargo check --locked -p dhttp --lib --target ${{ matrix.target }}
 
   android:
@@ -88,6 +94,7 @@ jobs:
           ndk-version: r27d
       - name: Check Android builds
         env:
+          DHTTP_ROOT_CA_PEM: ${{ secrets.DHTTP_ROOT_CA_PEM }}
           TARGET_CC: ${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/${{ matrix.clang }}-clang
           TARGET_AR: ${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
         run: cargo check --locked -p dhttp --lib --target ${{ matrix.target }}

@@ -25,6 +25,8 @@ jobs:
         with:
           python-version: "3.13"
       - name: Cover Rust and language SDK integration tests
+        env:
+          DHTTP_ROOT_CA_PEM: ${{ secrets.DHTTP_ROOT_CA_PEM }}
         shell: bash
         run: |
           set -euo pipefail
