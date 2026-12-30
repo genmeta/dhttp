@@ -20,7 +20,7 @@ fn selected(name: &str, records: &[&str]) -> Vec<IpAddr> {
             })
             .collect(),
     };
-    network::addresses(&nic)
+    network::filter_eligible(&nic)
 }
 
 #[test]
@@ -164,9 +164,8 @@ async fn interface_changes_update_the_factory_and_only_rebind_affected_addresses
     let old_addr = old.address();
     let old_socket = Arc::downgrade(&old);
     drop(old);
-    assert!(dock.find_socket(old_addr).is_some());
-    dock.recycle(old_addr, io::ErrorKind::NetworkDown.into());
     assert!(old_socket.upgrade().is_none());
+    dock.recycle(old_addr, io::ErrorKind::NetworkDown.into());
     assert_eq!(sockets().len(), 1);
     assert!(Arc::ptr_eq(&new, &binding().unwrap()));
 
@@ -222,12 +221,16 @@ async fn interface_changes_update_the_factory_and_only_rebind_affected_addresses
     tokio::time::sleep(Duration::from_millis(2600)).await;
     assert!(binding().is_none());
     tokio::time::sleep(Duration::from_millis(500)).await;
+    // Keep the old port occupied until its replacement has been registered.
     let previous = binding().unwrap();
+    let previous_addr = previous.address();
     network.apply(&removed);
-    assert!(dock.find_socket(previous.address()).is_some());
     network.apply(&added);
-    assert_eq!(sockets().len(), 2);
-    dock.recycle(previous.address(), io::ErrorKind::NetworkDown.into());
+    drop(previous);
+    assert!(dock.find_socket(previous_addr).is_none());
+    let replacement = binding().unwrap();
+    dock.recycle(previous_addr, io::ErrorKind::NetworkDown.into());
+    assert!(Arc::ptr_eq(&replacement, &binding().unwrap()));
     assert_eq!(sockets().len(), 1);
 
     // Another IPv4 address on the same interface should not open a second socket.

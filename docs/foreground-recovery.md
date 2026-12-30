@@ -10,7 +10,7 @@
 
 - 适配上游 `qdns` 的查询和发布接口，替换指向旧 `qresolve` 的路径依赖，核对 SDK 的显式 peers、系统解析和 H3 DNS 自举。STUN 节点按地址族交给 `bootstrap4/6`。本地绑定可先收发，Dock 取得同族 agent 后在原 socket 上启动探测。公网状态以实际发现的映射为准，首探失败后的恢复仍需单独验证。[qdns](../../dquic/qdns/src/lib.rs) · [Dock](../../dquic/qprotocol/src/dock.rs)
 - 去掉 dhttp 对已撤回接口 `ConnectionSet`、`track_connections`、`close_reason`、`SocketBinding`、`bind_interface` 和 `on_socket_error` 的依赖。每个进程的 `DhttpNetwork` 持有一个长期使用的 `h3x::Pool`。`watch_dog` 只处理网卡变化。绑定失败的 IP 独立重试，地址移除时停止。[当前 dhttp 实现](../dhttp/src/network.rs)
-- `Network` 根据 netwatcher 的地址变化维护本地 IP 到 ifindex 的映射。Dock 的常驻和临时 socket 都按本地 IP 查询网卡，查不到时由系统选路。同一 IP 属于多张网卡时，优先选取通过过滤的最小 ifindex。IP 换网卡或重新出现时，可以在新端口建立绑定，旧端口由 Dock 在出错时回收。
+- `Network` 根据 netwatcher 的地址变化维护本地 IP 到 ifindex 的映射。Dock 的常驻和临时 socket 都按本地 IP 查询网卡，查不到时由系统选路。同一 IP 属于多张网卡时，优先选取通过过滤的最小 ifindex。IP 换网卡时，Network 释放旧绑定的强引用，在新网卡上重新绑定。
 
 ## 2. 一次回前台如何处理
 
@@ -18,8 +18,8 @@
 | --- | --- |
 | 普通回前台、系统唤醒、短时离线后上线 | 网卡变化由 netwatcher 通知维护任务。原绑定仍可用时继续使用，已有流照常收发。 |
 | 新增网卡或地址 | 每张网卡的 IPv4、IPv6 各维护一个当前绑定。原地址仍可用时沿用原绑定，首次选择时优先私有地址。mDNS 跟随成功绑定的地址。 |
-| 网卡地址消失 | dhttp 更新网卡映射和 mDNS 组播，停止该地址的绑定重试。旧 socket 在 Dock 回收前仍保留在地址簿中。同一 IP 对应多个端口时，mDNS 可能返回端口号较小的旧地址。 |
-| Dock 调用 `on_socket_closed(bound_addr, cause)` | Dock 同步撤销登记并通知 Network。若关闭的是当前绑定，Network 移除该记录并启动一个恢复任务。任务等待三秒后尝试重绑，成功后登记新端口。旧端口的迟到回调只释放对应的 socket 引用。 |
+| 网卡地址消失 | Network 移除对应状态，释放旧 socket 的强引用并退出 mDNS 组播，或停止该地址的重试。最后一个强引用释放后，Dock 的收包任务退出并撤销登记。 |
+| Dock 调用 `on_socket_closed(bound_addr, cause)` | 当前绑定从 `Living` 转为 `Reviving`，每隔三秒尝试重绑，成功后转回 `Living`。旧端口的迟到回调不影响新绑定。 |
 | 单次 STUN 失败或公网映射撤销 | 交给 Dock 维护映射。局域网绑定和可用 H3 连接继续工作。一次业务发包失败也可能只导致 QUIC 退役一条路径，维护任务不能假定之后一定有 socket 关闭回调。 |
 
 静默失联仍由 QUIC 路径验证和超时检测。网卡快照刷新完成后，旧路径也可能需要等待协议层判定可达性。[QUIC 路径验证](../../dquic/qtransport/src/path/set.rs)
