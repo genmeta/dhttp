@@ -20,7 +20,7 @@ fn selected(name: &str, records: &[&str]) -> Vec<IpAddr> {
             })
             .collect(),
     };
-    network::filter_eligible(&nic)
+    network::filter_eligible(&nic).collect()
 }
 
 #[test]
@@ -78,6 +78,30 @@ fn keep_dual_stack_unicast_and_loopback_only() {
         ),
         expected
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn prefer_stable_ipv6_and_keep_one_temporary_address_per_uncovered_prefix() {
+    let records = [
+        "fd00::1", "fd00::2", "fd01::1", "fd01::2", "fd02::1", "fd02::2",
+    ]
+    .map(|ip| IpRecord {
+        ip: ip.parse().unwrap(),
+        prefix_len: 64,
+    });
+    let queries = std::cell::Cell::new(0);
+    let mut ips = network::prefer_stable_ipv6(records.iter(), |addr| {
+        queries.set(queries.get() + 1);
+        match addr.segments() {
+            [0xfd00, .., 2] => 0,    // A stable address following a temporary one.
+            [0xfd02, .., 2] => 0x10, // A deprecated address cannot displace a temporary one.
+            _ => 0x80,
+        }
+    });
+    assert_eq!(ips.next(), Some(records[1].ip));
+    assert_eq!(queries.get(), 2);
+    assert_eq!(ips.collect::<Vec<_>>(), [records[2].ip, records[4].ip]);
 }
 
 #[tokio::test(start_paused = true)]
