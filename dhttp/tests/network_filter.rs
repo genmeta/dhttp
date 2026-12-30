@@ -4,7 +4,7 @@ pub mod implementation;
 pub use implementation::*;
 
 use dquic::{Dock, RootCerts};
-use netwatcher::{Interface, InterfaceDiff, IpRecord, UpdateDiff};
+use netwatcher::{Interface, InterfaceDiff, IpRecord, Update, UpdateDiff};
 use std::{collections::HashMap, io, net::IpAddr, sync::Arc, time::Duration};
 
 fn selected(name: &str, records: &[&str]) -> Vec<IpAddr> {
@@ -95,14 +95,19 @@ async fn interface_changes_update_the_factory_and_only_rebind_affected_addresses
             .ifindex()
     };
     let addresses = ArcAddrBook::global().watch_endpoints();
-    let binding = || {
-        addresses.borrow().iter().find_map(|ep| match ep {
-            dquic::dbasis::EndpointAddr::Direct { addr } if addr.ip() == ip => {
-                dock.find_socket(*addr)
-            }
-            _ => None,
-        })
+    let sockets = || {
+        addresses
+            .borrow()
+            .iter()
+            .filter_map(|ep| match ep {
+                dquic::dbasis::EndpointAddr::Direct { addr } if addr.ip() == ip => {
+                    dock.find_socket(*addr)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
     };
+    let binding = || sockets().into_iter().next();
     let old = binding().unwrap();
     let index = old.ifindex();
     let mut nic = netwatcher::list_interfaces()
@@ -113,56 +118,98 @@ async fn interface_changes_update_the_factory_and_only_rebind_affected_addresses
     let loopback = HashMap::from([(index, nic.clone())]);
     let mut other = nic.clone();
     other.index += 1;
-    let mut interfaces = HashMap::from([(index, nic), (other.index, other.clone())]);
-    let mut diff = UpdateDiff::default();
-    diff.added.insert(other.index, other);
-    network.apply(&interfaces, Some(&diff));
+    let mut update = Update {
+        is_initial: false,
+        interfaces: HashMap::from([(index, nic), (other.index, other.clone())]),
+        diff: UpdateDiff::default(),
+    };
+    update.diff.added.insert(other.index, other);
+    network.apply(&update);
+    assert_eq!(sockets().len(), 1);
     assert!(Arc::ptr_eq(&old, &binding().unwrap()));
     assert_eq!(probe(), index);
 
-    interfaces.get_mut(&index).unwrap().name = "docker0".into();
-    let mut diff = UpdateDiff::default();
-    diff.modified.insert(
+    update.interfaces.get_mut(&index).unwrap().name = "docker0".into();
+    update.diff = UpdateDiff::default();
+    update.diff.modified.insert(
         index,
         InterfaceDiff {
             name_changed: true,
             ..Default::default()
         },
     );
-    network.apply(&interfaces, Some(&diff));
-    let new = binding().unwrap();
-    assert!(dock.find_socket(old.address()).is_none());
-    assert_eq!(new.ifindex(), index + 1);
+    network.apply(&update);
+    assert_eq!(sockets().len(), 2);
+    let new = sockets()
+        .into_iter()
+        .find(|s| s.ifindex() == index + 1)
+        .unwrap();
+    assert_ne!(old.address(), new.address());
     assert_eq!(probe(), index + 1);
+    let old_addr = old.address();
+    drop(old);
+    assert!(dock.find_socket(old_addr).is_some());
+    dock.recycle(old_addr, io::ErrorKind::NetworkDown.into());
+    assert_eq!(sockets().len(), 1);
+    assert!(Arc::ptr_eq(&new, &binding().unwrap()));
 
-    let mut diff = UpdateDiff::default();
-    let other = interfaces.get_mut(&(index + 1)).unwrap();
-    diff.modified.entry(other.index).or_default().addrs_removed = std::mem::take(&mut other.ips);
-    network.apply(&interfaces, Some(&diff));
-    assert!(binding().is_none());
+    update.diff = UpdateDiff::default();
+    let other = update.interfaces.get_mut(&(index + 1)).unwrap();
+    update
+        .diff
+        .modified
+        .entry(other.index)
+        .or_default()
+        .addrs_removed = std::mem::take(&mut other.ips);
+    network.apply(&update);
+    assert!(Arc::ptr_eq(&new, &binding().unwrap()));
     assert_eq!(probe(), index);
-    network.apply(&HashMap::new(), None);
+    dock.recycle(new.address(), io::ErrorKind::NetworkDown.into());
+    assert!(binding().is_none());
+    let removed = Update {
+        is_initial: false,
+        interfaces: HashMap::new(),
+        diff: UpdateDiff {
+            removed: loopback.clone(),
+            ..Default::default()
+        },
+    };
+    let added = Update {
+        is_initial: false,
+        interfaces: loopback.clone(),
+        diff: UpdateDiff {
+            added: loopback,
+            ..Default::default()
+        },
+    };
+    network.apply(&removed);
     assert_eq!(probe(), 0);
 
     dock.with_socket_factory(Arc::new(|_| Err(io::ErrorKind::AddrNotAvailable.into())));
-    network.apply(&loopback, None);
+    network.apply(&added);
     assert!(binding().is_none());
     dock.with_socket_factory(Arc::new(move |addr| dquic::UdpSocket::bind(addr, index)));
     // No watch_dog is running and there is no new interface snapshot.
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let recovered = binding().unwrap();
-    network.apply(&loopback, Some(&UpdateDiff::default()));
+    network.apply(&added);
+    assert_eq!(sockets().len(), 1);
     assert!(Arc::ptr_eq(&recovered, &binding().unwrap()));
     dock.with_socket_factory(Arc::new(|_| Err(io::ErrorKind::AddrNotAvailable.into())));
     dock.recycle(recovered.address(), io::ErrorKind::ConnectionReset.into());
-    network.apply(&HashMap::new(), None);
+    network.apply(&removed);
     // Re-adding the same IP starts a fresh delay. The old retry must not act on it.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    network.apply(&loopback, None);
+    network.apply(&added);
     dock.with_socket_factory(Arc::new(move |addr| dquic::UdpSocket::bind(addr, index)));
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(binding().is_none());
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(binding().is_some());
-    network.apply(&HashMap::new(), None);
+    let previous = binding().unwrap();
+    network.apply(&removed);
+    assert!(dock.find_socket(previous.address()).is_some());
+    network.apply(&added);
+    assert_eq!(sockets().len(), 2);
+    dock.recycle(previous.address(), io::ErrorKind::NetworkDown.into());
+    assert_eq!(sockets().len(), 1);
 }
