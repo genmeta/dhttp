@@ -59,8 +59,8 @@ cargo test --locked -p dhttp
 
 ### Rust client
 
-Call `dhttp::init()` once in the application's Tokio runtime. Load a named
-endpoint or call `dhttp::get` for an anonymous request. The local profile
+Call `dhttp::init()` once on a Tokio runtime that stays alive until the process
+exits. Load a named endpoint or call `dhttp::get` for an anonymous request. The local profile
 `~/.dhttp/alice/ssl` contains `fullchain.crt`, `privkey.pem` (Unix mode `0400`)
 and `stapling.ocsp`. Use `DHTTP_HOME` to change the profile root, or
 `dhttp::load_from(path)` for one specific profile.
@@ -79,7 +79,7 @@ async fn main() -> dhttp::Result<()> {
     let mut text = String::new();
     res.read_to_string(&mut text).await?;
     println!("{} replied {text}", bob.name());
-    dhttp::shutdown().await
+    Ok(())
 }
 ```
 

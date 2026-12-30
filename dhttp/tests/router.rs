@@ -99,5 +99,4 @@ async fn routes_are_live_but_settings_are_per_connection() {
     anonymous.dismiss();
     assert!(registry.get(None).is_none());
     ArcH3Endpoint::from(bob).dismiss();
-    dhttp::shutdown().await.unwrap();
 }

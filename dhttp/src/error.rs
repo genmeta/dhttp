@@ -6,8 +6,6 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error("call dhttp::init first")]
     NetworkNotInitialized,
-    #[error("dhttp has shut down")]
-    Stopped,
     #[error("invalid request: {0}")]
     InvalidRequest(String),
     #[error(transparent)]

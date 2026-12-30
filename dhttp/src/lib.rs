@@ -1,4 +1,4 @@
-//! HTTP/3 over dquic. Keep the Tokio runtime alive until `shutdown` completes.
+//! HTTP/3 over dquic. Initialize the network on the process's long-lived Tokio runtime.
 pub(crate) mod endpoint;
 mod error;
 pub(crate) mod network;
@@ -28,15 +28,7 @@ pub const DHTTP_ROOT_CA_DER: &[u8] = include_bytes!("../root.der");
 
 /// Initialize discovery and apply the first interface list before returning.
 pub async fn init() -> Result<()> {
-    network::Network::global(true).await.map(|_| ())
-}
-
-/// Stop listening and release only the bindings owned by dhttp.
-pub async fn shutdown() -> Result<()> {
-    if let Some(network) = network::Network::global(false).await? {
-        network.shutdown().await;
-    }
-    Ok(())
+    network::Network::global().await.map(|_| ())
 }
 
 /// Load credentials and accept incoming QUIC connections for this name.

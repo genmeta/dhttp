@@ -134,13 +134,6 @@ impl H3EndpointRegistry {
             })
             .clone()
     }
-
-    pub(crate) fn clear(&self) {
-        let endpoints: Vec<_> = self.0.read().unwrap().values().cloned().collect();
-        for endpoint in endpoints {
-            endpoint.dismiss();
-        }
-    }
 }
 
 impl From<Arc<Endpoint>> for ArcH3Endpoint {

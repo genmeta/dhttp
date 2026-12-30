@@ -19,5 +19,4 @@ async fn stun_uses_name_service_addresses_for_both_families() {
     let stun = Dock::global().topology().stun();
     assert_eq!(&*stun.stun_servers4(), &[v4, next4]);
     assert_eq!(&*stun.stun_servers6(), &[v6]);
-    dhttp::shutdown().await.unwrap();
 }

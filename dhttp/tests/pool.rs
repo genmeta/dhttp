@@ -134,5 +134,4 @@ async fn crossed_dials_keep_the_peer_with_its_connection() {
     })
     .await
     .unwrap();
-    shutdown().await.unwrap();
 }
