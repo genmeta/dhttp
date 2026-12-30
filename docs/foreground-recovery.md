@@ -4,7 +4,7 @@
 
 本方案以 dquic 的 `a110877a`、h3x 的 `bce9c88` 和待适配的 dhttp `c5814a8` 为基线。应用回到前台或系统唤醒时，无需主动刷新网络。
 
-**当前适配进度。** dhttp 根据 netwatcher 的增量事件更新绑定，Dock 负责收包、路由登记、回收和 STUN。`Network::join_internet` 通过 NameServices 分别解析 IPv4 和 IPv6 节点。任一地址族取得结果后，Dock 就能在该族已有的 socket 上启动探测。UDP 绑定失败时，dhttp 每隔三秒重试。mDNS 加退组失败时，每隔一秒重试。请求总期限与真机验收仍属于后续工作。
+**当前适配进度。** dhttp 根据 netwatcher 的增量事件更新绑定，Dock 负责收包、路由登记、回收和 STUN。`Network::join_internet` 通过 NameServices 分别解析 IPv4 和 IPv6 节点。任一地址族取得结果后，Dock 就能在该族已有的 socket 上启动探测。UDP 绑定失败时，dhttp 每隔三秒重试。内网绑定建立或移除时，dhttp 同步尝试一次 mDNS 加组或退组，失败仅记录告警。请求总期限与真机验收仍属于后续工作。
 
 ## 1. 先让 dhttp 对接现有上游
 

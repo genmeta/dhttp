@@ -1,10 +1,11 @@
-use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, io, net::SocketAddr, sync::Arc};
 
-use dquic::{Dock, NameServices, RootCerts, dbasis::net::Family, qtls::TlsConfigError};
+use dquic::{Dock, NameServices, RootCerts, UdpSocket, dbasis::net::Family, qtls::TlsConfigError};
 use futures::StreamExt;
+use netwatcher::{AsyncWatch, Interface, async_adapter::Tokio};
 use tokio::sync::OnceCell;
 
-use super::Network;
+use super::{Network, local_addr};
 use crate::{CertificateDer, DHTTP_ROOT_CA_DER, Result};
 
 impl Network {
@@ -60,5 +61,38 @@ impl Network {
                 _ => None,
             })),
         }
+    }
+
+    pub(crate) async fn launch_netio(self: &Arc<Self>) -> Result<AsyncWatch> {
+        let mut watcher =
+            netwatcher::watch_interfaces_async::<Tokio>().map_err(io::Error::other)?;
+        let initial = watcher.changed().await;
+        *self.ifindices.write().unwrap() = Self::indices(&initial.interfaces);
+
+        let dock = Dock::global();
+        let network = self.clone();
+        dock.with_socket_factory(Arc::new(move |addr| {
+            let index = network.ifindex(addr).unwrap_or(0);
+            UdpSocket::bind(addr, index)
+        }));
+        let network = self.clone();
+        dock.on_socket_closed(Arc::new(move |addr, cause| {
+            network.on_closed(addr, cause);
+        }));
+        self.apply(&initial);
+        Ok(watcher)
+    }
+
+    fn indices(interfaces: &HashMap<u32, Interface>) -> HashMap<SocketAddr, u32> {
+        let mut indices = HashMap::new();
+        for nic in interfaces.values() {
+            for record in &nic.ips {
+                let index = indices
+                    .entry(local_addr(nic.index, record.ip))
+                    .or_insert(nic.index);
+                *index = (*index).min(nic.index);
+            }
+        }
+        indices
     }
 }
