@@ -122,9 +122,9 @@ returns 404. Register `/` separately for each method that needs a default handle
 
 Calling `listen` starts or updates the QUIC listener.
 Call `dhttp::ArcH3Endpoint::from(bob.clone()).dismiss()` to
-remove its registration, routes and local pool. Dismissal sends no GOAWAY.
-Peers may keep using a pooled connection, but new requests on it are rejected
-even after the same name is registered again. When both traits are in scope, use
+stop listening and remove its registration and local pool. Existing connections
+keep using their original endpoint's routes. After the same name is registered
+again, new connections to it use the new routes. When both traits are in scope, use
 `ClientAction::get(&bob, url).await` and `ServerAction::get(&bob, path, handler)`.
 
 Listener scopes apply to inbound QUIC connections. A peer on a connection

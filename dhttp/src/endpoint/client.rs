@@ -4,9 +4,7 @@ use dquic::ddns::DhttpNameExt;
 use http::uri::Scheme;
 
 use super::ArcH3Endpoint;
-use crate::{
-    Endpoint, Error, H3ErrorCode, Method, Read, Request, Response, Result, Uri, Write, pool::Pools,
-};
+use crate::{Endpoint, Error, Method, Read, Request, Response, Result, Uri, Write, pool::Pools};
 
 macro_rules! client_method {
     ($name:ident, $method:ident) => {
@@ -86,32 +84,19 @@ impl ClientAction for ArcH3Endpoint {
         };
 
         let pools = Pools::global();
-        let cached = {
-            let _registered = self.registered()?;
-            pools.get_connection(name.as_deref(), &target)
-        };
+        let cached = pools.get_connection(name.as_deref(), &target);
         let (local, remote, h3) = if let Some(connection) = cached {
             connection
         } else {
             let (local, remote, quic) = endpoint.connect(target.clone()).await?;
-            let registered = self.registered().inspect_err(|_| {
-                drop(
-                    quic.clone()
-                        .close(H3ErrorCode::NoError.into(), "endpoint dismissed"),
-                );
-            })?;
+            let settings = self.0.read().unwrap().settings.clone();
             let h3 = pools
                 .get(local.clone())
-                .add(
-                    &target,
-                    quic.clone(),
-                    remote.clone(),
-                    registered.settings.clone(),
-                )
+                .add(&target, quic.clone(), remote.clone(), settings)
                 .inspect_err(|e| drop(quic.clone().close(e.code.into(), &e.reason)))?;
-            drop(registered);
             if let Some(local) = &local {
-                self.serve(h3.clone(), local.clone(), Some(remote.clone()));
+                self.clone()
+                    .serve(h3.clone(), local.clone(), Some(remote.clone()));
             }
             (local, remote, h3)
         };
