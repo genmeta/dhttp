@@ -63,10 +63,11 @@ Call `dhttp::init()` once on a Tokio runtime that stays alive until the process
 exits. Load a named endpoint or call `dhttp::get` for an anonymous request. The local profile
 `~/.dhttp/alice/ssl` contains `fullchain.crt`, `privkey.pem` (Unix mode `0400`)
 and `stapling.ocsp`. Use `DHTTP_HOME` to change the profile root, or
-`dhttp::load_from(path)` for one specific profile.
+`Endpoint::load_from_path(dir)` to infer the name from the profile directory.
+Use `Endpoint::load_from_name_and_path("alice", dir)` when the directory has a different name.
 
 ```rust,no_run
-use dhttp::{ClientAction, Endpoint, EndpointExt, RemoteAuthority};
+use dhttp::{ClientAction, Endpoint, Load, RemoteAuthority};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::main]
@@ -92,7 +93,7 @@ sender. Anonymous requests have neither identity extension.
 ### Rust listener
 
 ```rust,no_run
-use dhttp::{Endpoint, EndpointExt, Scope, ServerAction};
+use dhttp::{Endpoint, Load, Scope, ServerAction};
 use tokio::io::AsyncWriteExt;
 
 #[tokio::main]
