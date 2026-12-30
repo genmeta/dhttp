@@ -57,15 +57,16 @@ async fn crossed_dials_keep_the_peer_with_its_connection() {
             req.shutdown().await.unwrap();
             res.head_ready().await.unwrap();
         }
-        let (a_pool, b_pool) = {
-            let pools = pool::POOLS.lock().unwrap();
-            assert_eq!(pools.len(), 2);
-            (pools[&a_key].clone(), pools[&b_key].clone())
-        };
-        for (owner, peers, target, preferred) in [
-            (&alice, a_pool, bob.name(), Role::Client),
-            (&bob, b_pool, alice.name(), Role::Server),
+        let pools = pool::Pools::global();
+        for (owner, key, target, preferred) in [
+            (&alice, a_key, bob.name(), Role::Client),
+            (&bob, b_key, alice.name(), Role::Server),
         ] {
+            assert!(pools.get_connection(None, target).is_none());
+            let name = owner.name().to_ascii_uppercase();
+            let (local, ..) = pools.get_connection(Some(&name), target).unwrap();
+            assert_eq!(local, key);
+            let peers = pools.get(local);
             // The server's handshake callback may run after the client opened its first stream.
             let (outgoing, incoming) = loop {
                 let (outgoing, _) = peers.get(target, Role::Client).unwrap();
@@ -103,19 +104,20 @@ async fn crossed_dials_keep_the_peer_with_its_connection() {
         let (mut req, res) = anonymous.get("https://alice~/anon").await.unwrap();
         req.shutdown().await.unwrap();
         res.head_ready().await.unwrap();
-        assert!(pool::Pool::lookup(None, alice.name()).is_some());
-        assert!(pool::Pool::lookup(Some(bob.name()), alice.name()).is_some());
+        let (alice_name, bob_name) = (alice.name(), bob.name());
+        assert!(pools.get_connection(None, alice_name).is_some());
+        assert!(pools.get_connection(Some(bob_name), alice_name).is_some());
         ArcH3Endpoint::from(alice.clone()).dismiss();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while pool::Pool::lookup(None, alice.name()).is_some()
-                || pool::Pool::lookup(Some(bob.name()), alice.name()).is_some()
+            while pools.get_connection(None, alice_name).is_some()
+                || pools.get_connection(Some(bob_name), alice_name).is_some()
             {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .expect("GOAWAY must retire the old endpoint from both peer pools");
-        assert!(pool::Pool::lookup(Some(alice.name()), bob.name()).is_none());
+        assert!(pools.get_connection(Some(alice_name), bob_name).is_none());
         alice
             .fallback(|_, mut res| async move {
                 res.set_status(StatusCode::NO_CONTENT);

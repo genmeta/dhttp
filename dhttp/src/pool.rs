@@ -11,27 +11,22 @@ use crate::{LocalAuthority, RemoteAuthority};
 
 pub(crate) type H3Conn = H3Connection<ArcConnection>;
 
-pub(crate) static POOLS: LazyLock<Mutex<HashMap<Option<LocalAuthority>, Pool>>> =
-    LazyLock::new(Default::default);
-
 #[derive(Default)]
-struct Entry {
-    next_id: u64,
-    connections: BTreeMap<u64, (H3Conn, RemoteAuthority)>,
-}
+pub(crate) struct Pools(Mutex<HashMap<Option<LocalAuthority>, Pool>>);
 
-#[derive(Clone, Default)]
-pub(crate) struct Pool {
-    entries: Arc<Mutex<HashMap<String, Entry>>>,
-}
+impl Pools {
+    pub(crate) fn global() -> &'static Self {
+        static POOLS: LazyLock<Pools> = LazyLock::new(Default::default);
+        &POOLS
+    }
 
-impl Pool {
     // Before a handshake we have the endpoint name, but no LocalAuthority yet.
-    pub(crate) fn lookup(
+    pub(crate) fn get_connection(
+        &self,
         name: Option<&str>,
         target: &str,
     ) -> Option<(Option<LocalAuthority>, RemoteAuthority, H3Conn)> {
-        let pools = POOLS.lock().unwrap();
+        let pools = self.0.lock().unwrap();
         let (local, pool) = match name {
             None => pools.get_key_value(&None)?,
             Some(name) => pools.iter().find(|(key, _)| {
@@ -50,10 +45,32 @@ impl Pool {
         Some((local.clone(), remote, h3))
     }
 
-    pub(crate) fn for_local(local: Option<LocalAuthority>) -> Self {
-        POOLS.lock().unwrap().entry(local).or_default().clone()
+    pub(crate) fn get(&self, local: Option<LocalAuthority>) -> Pool {
+        self.0.lock().unwrap().entry(local).or_default().clone()
     }
 
+    pub(crate) fn remove(&self, name: Option<&str>) {
+        let mut pools = self.0.lock().unwrap();
+        pools.retain(|local, _| match (local, name) {
+            (None, None) => false,
+            (Some(local), Some(name)) => !local.name().eq_ignore_ascii_case(name),
+            _ => true,
+        });
+    }
+}
+
+#[derive(Default)]
+struct Entry {
+    next_id: u64,
+    connections: BTreeMap<u64, (H3Conn, RemoteAuthority)>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Pool {
+    entries: Arc<Mutex<HashMap<String, Entry>>>,
+}
+
+impl Pool {
     pub(crate) fn add(
         &self,
         key: &str,

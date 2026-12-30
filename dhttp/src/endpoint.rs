@@ -19,7 +19,7 @@ pub use server::ServerAction;
 
 use crate::{
     Endpoint, H3ErrorCode, LocalAuthority, RemoteAuthority, Result, Scopes, Settings, StatusCode,
-    pool::{H3Conn, POOLS, Pool},
+    pool::{H3Conn, Pools},
     router::Router,
 };
 
@@ -111,14 +111,7 @@ impl ArcH3Endpoint {
             endpoints.remove(&key);
             let mut endpoint = self.0.write().unwrap();
             endpoint.endpoint.clone().dismiss();
-            POOLS
-                .lock()
-                .unwrap()
-                .retain(|local, _| match (local, &key) {
-                    (None, None) => false,
-                    (Some(local), Some(name)) => !local.name().eq_ignore_ascii_case(name),
-                    _ => true,
-                });
+            Pools::global().remove(key.as_deref());
             endpoint.router.close()
         };
         // Handler destructors may call back into the registry.
@@ -146,7 +139,7 @@ impl ArcH3Endpoint {
             };
             let settings = registered.settings.clone();
             let h3 = match &remote {
-                Some(peer) => Pool::for_local(Some(local.clone())).add(
+                Some(peer) => Pools::global().get(Some(local.clone())).add(
                     &peer.name().to_ascii_lowercase(),
                     quic.clone(),
                     peer.clone(),
