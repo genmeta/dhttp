@@ -49,7 +49,6 @@ pub async fn load_from(dir: &Path) -> Result<Arc<Endpoint>> {
 }
 
 async fn load_credentials(name: &str, dir: &Path) -> Result<Arc<Endpoint>> {
-    network::ensure_roots()?;
     let ssl = dir.join("ssl");
     let cert = ssl.join("fullchain.crt");
     let key = ssl.join("privkey.pem");

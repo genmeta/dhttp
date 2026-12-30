@@ -8,6 +8,7 @@ async fn recycling_rebinds_synchronously_and_shutdown_preserves_unowned_sockets(
     let temporary = dock
         .ephemeral_socket("127.0.0.1:0".parse().unwrap())
         .unwrap();
+    dhttp::shutdown().await.unwrap();
     assert!(matches!(
         dhttp::refresh().await,
         Err(Error::NetworkNotInitialized)
@@ -28,6 +29,11 @@ async fn recycling_rebinds_synchronously_and_shutdown_preserves_unowned_sockets(
     };
     let initial = sockets();
     let old = initial.iter().find(|s| s.address().is_ipv4()).unwrap();
+    let probe = dock
+        .ephemeral_socket("127.0.0.1:0".parse().unwrap())
+        .unwrap();
+    assert_ne!(old.ifindex(), 0);
+    assert_eq!(probe.socket().ifindex(), old.ifindex());
     dhttp::refresh().await.unwrap();
     assert!(
         initial
@@ -47,5 +53,6 @@ async fn recycling_rebinds_synchronously_and_shutdown_preserves_unowned_sockets(
     dhttp::shutdown().await.unwrap();
     assert!(sockets().is_empty());
     assert!(dock.find_socket(temporary.socket().address()).is_some());
+    assert!(matches!(dhttp::refresh().await, Err(Error::Stopped)));
     assert!(matches!(dhttp::init().await, Err(Error::Stopped)));
 }

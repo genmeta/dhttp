@@ -22,10 +22,15 @@ pub use netwatcher::set_android_context;
 
 pub use endpoint::{ArcH3Endpoint, H3EndpointRegistry, execute, get, load_from, normalize};
 pub use error::{Error, Result};
-pub use network::{init, refresh, shutdown};
+pub use network::{refresh, shutdown};
 pub use shortcut::Shortcut;
 
 pub const DHTTP_ROOT_CA_DER: &[u8] = include_bytes!("../root.der");
+
+/// Initialize discovery and apply the first interface list before returning.
+pub async fn init() -> Result<()> {
+    network::Network::init().await
+}
 
 /// Load credentials and accept incoming QUIC connections for this name.
 pub trait EndpointExt: Sized {
