@@ -1,7 +1,8 @@
 mod support;
 
 use dhttp::{
-    ArcH3Endpoint, EndpointExt, H3EndpointRegistry, Scope, ServerAction, Settings, StatusCode,
+    ArcH3Endpoint, ClientAction, Endpoint, H3EndpointRegistry, Load, Scope, ServerAction, Settings,
+    StatusCode,
 };
 use dquic::{CertificateDer, Dock, RootCerts, dbasis::EndpointAddr, qtls::PemObject};
 use std::{fs, time::Duration};
@@ -16,14 +17,14 @@ async fn routes_are_live_but_settings_are_per_connection() {
         CertificateDer::from_pem_slice(&fs::read(root.join("ca.crt")).unwrap()).unwrap(),
     ])
     .unwrap();
-    let bob = dhttp::load_from(&root.join("bob")).await.unwrap();
-    bob.get("/item", |_, mut res| async move {
+    let bob = Endpoint::load_from_path(&root.join("bob")).await.unwrap();
+    ServerAction::get(&bob, "/item", |_, mut res| async move {
         res.write_all(b"get").await?;
         res.shutdown().await?;
         Ok(())
     })
     .unwrap();
-    bob.post("/item", |_, mut res| async move {
+    ServerAction::post(&bob, "/item", |_, mut res| async move {
         res.write_all(b"post").await?;
         res.shutdown().await?;
         Ok(())
@@ -45,10 +46,11 @@ async fn routes_are_live_but_settings_are_per_connection() {
     }
     bob.listen(Scope::Internal).await.unwrap();
     assert!(endpoint.scopes().unwrap().contains(Scope::Internal));
+    let anonymous = ArcH3Endpoint::anonymous();
     // The client can open streams before the server accepts its Finished.
     // Use a separate discovery key so the blocked connection cannot be reused below.
     let (mut req, res) =
-        tokio::time::timeout(Duration::from_secs(5), dhttp::get("https://bob~:1/item"))
+        tokio::time::timeout(Duration::from_secs(5), anonymous.get("https://bob~:1/item"))
             .await
             .unwrap()
             .unwrap();
@@ -62,7 +64,8 @@ async fn routes_are_live_but_settings_are_per_connection() {
 
     tokio::time::timeout(Duration::from_secs(10), async {
         for (method, expected) in [(dhttp::Method::GET, "get"), (dhttp::Method::POST, "post")] {
-            let (mut req, mut res) = dhttp::execute(method, "https://bob~/item?q=1")
+            let (mut req, mut res) = anonymous
+                .execute(method, "https://bob~/item?q=1")
                 .await
                 .unwrap();
             req.shutdown().await.unwrap();
@@ -70,31 +73,31 @@ async fn routes_are_live_but_settings_are_per_connection() {
             res.read_to_string(&mut body).await.unwrap();
             assert_eq!(body, expected);
         }
-        let (mut req, res) = dhttp::get("https://bob~/missing").await.unwrap();
+        let (mut req, res) = anonymous.get("https://bob~/missing").await.unwrap();
         req.shutdown().await.unwrap();
         res.head_ready().await.unwrap();
         assert_eq!(res.status().unwrap(), StatusCode::NOT_FOUND);
 
         // A zero header budget rejects the next handshake's HTTP requests.
         endpoint.set_settings(Settings::new(0u32.into(), 0u32.into(), 0u32.into()));
-        bob.get("/item", |_, mut res| async move {
+        ServerAction::get(&bob, "/item", |_, mut res| async move {
             res.set_status(StatusCode::NO_CONTENT);
             res.shutdown().await?;
             Ok(())
         })
         .unwrap();
-        let (mut req, res) = dhttp::get("https://bob~/item").await.unwrap();
+        let (mut req, res) = anonymous.get("https://bob~/item").await.unwrap();
         req.shutdown().await.unwrap();
         res.head_ready().await.unwrap();
         assert_eq!(res.status().unwrap(), StatusCode::NO_CONTENT);
-        let (mut req, res) = dhttp::get("https://bob~:2/item").await.unwrap();
+        let (mut req, res) = anonymous.get("https://bob~:2/item").await.unwrap();
         let _ = req.shutdown().await;
         assert!(res.head_ready().await.is_err());
     })
     .await
     .unwrap();
 
-    let anonymous = registry.try_get(None).unwrap();
+    assert!(registry.try_get(None).is_some());
     assert!(anonymous.listen(Scope::Loopback).is_err());
     anonymous.dismiss();
     assert!(registry.try_get(None).is_none());

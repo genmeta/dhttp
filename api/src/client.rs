@@ -1,5 +1,5 @@
 use crate::{BodyReader, Error, ErrorCode, Result, UploadBody, lifecycle::Scope};
-use dhttp::{ClientAction, Endpoint, EndpointExt, ReadResponse, WriteRequest};
+use dhttp::{ArcH3Endpoint, ClientAction, Endpoint, Load, ReadResponse, WriteRequest};
 use http_body_util::BodyExt;
 use std::{
     future::Future,
@@ -38,7 +38,9 @@ impl Client {
 
     pub async fn load_from(path: impl AsRef<Path>) -> Result<Self> {
         let path = std::path::absolute(path.as_ref())?;
-        let identity = dhttp::load_from(&path).await.map_err(identity_error)?;
+        let identity = Endpoint::load_from_path(&path)
+            .await
+            .map_err(identity_error)?;
         Ok(Self::new(Some(identity), Some(path)))
     }
 
@@ -94,9 +96,10 @@ impl Client {
             Error::new(ErrorCode::Identity, "anonymous client has no credentials")
         })?;
         let replacement = match &self.inner.profile {
-            Some(path) => dhttp::load_from(path).await.map_err(identity_error)?,
-            None => Endpoint::load(&name).await.map_err(identity_error)?,
-        };
+            Some(path) => Endpoint::load_from_path(path).await,
+            None => Endpoint::load(&name).await,
+        }
+        .map_err(identity_error)?;
         *self.inner.endpoint.write().unwrap() = Some(replacement);
         Ok(())
     }
@@ -233,10 +236,10 @@ async fn exchange(
     });
     let method = message.method().clone();
     let uri = message.uri().clone();
-    let (upload, response) = match endpoint {
-        Some(ep) => ep.execute(method.clone(), uri).await?,
-        None => dhttp::execute(method.clone(), uri).await?,
-    };
+    let (upload, response) = endpoint
+        .map_or_else(ArcH3Endpoint::anonymous, ArcH3Endpoint::from)
+        .execute(method.clone(), uri)
+        .await?;
     if let Some(owner) = options.expected_remote_owner_hash {
         let remote = response
             .extension::<dhttp::RemoteAuthority>()?

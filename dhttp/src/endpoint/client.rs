@@ -128,14 +128,3 @@ impl ClientAction for ArcH3Endpoint {
         Ok((req, res))
     }
 }
-
-pub async fn execute(
-    method: Method,
-    uri: impl TryInto<Uri> + Send,
-) -> Result<(Request<Write>, Response<Read>)> {
-    ArcH3Endpoint::anonymous().execute(method, uri).await
-}
-
-pub async fn get(uri: impl TryInto<Uri> + Send) -> Result<(Request<Write>, Response<Read>)> {
-    execute(Method::GET, uri).await
-}

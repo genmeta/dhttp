@@ -1,8 +1,8 @@
 mod support;
 
 use dhttp::{
-    ArcH3Endpoint, ClientAction, EndpointExt, H3EndpointRegistry, LocalAuthority, RemoteAuthority,
-    Scope, Shortcut,
+    ArcH3Endpoint, ClientAction, Endpoint, H3EndpointRegistry, Load, LocalAuthority,
+    RemoteAuthority, Scope, Shortcut,
 };
 use dquic::{CertificateDer, Dock, RootCerts, dbasis::EndpointAddr, qtls::PemObject};
 use std::{fs, time::Duration};
@@ -14,9 +14,9 @@ async fn authenticated_and_anonymous_requests_over_udp() {
     let root = tmp.path();
     support::credentials::generate(
         root,
-        &[("server", "server.dhttp.net"), ("alice", "alice.dhttp.net")],
+        &[("custom", "server.dhttp.net"), ("alice", "alice.dhttp.net")],
     );
-    assert!(dhttp::load_from(&root.join("alice")).await.is_err());
+    assert!(Endpoint::load_from_path(&root.join("alice")).await.is_err());
     assert!(matches!(
         RootCerts::certificates(),
         Err(dquic::qtls::TlsConfigError::RootCertsNotSet)
@@ -25,14 +25,17 @@ async fn authenticated_and_anonymous_requests_over_udp() {
         CertificateDer::from_pem_slice(&fs::read(root.join("ca.crt")).unwrap()).unwrap(),
     ])
     .unwrap();
-    let alice = dhttp::load_from(&root.join("alice")).await.unwrap();
-    let server = dhttp::load_from(&root.join("server")).await.unwrap();
+    let alice = Endpoint::load_from_path(&root.join("alice")).await.unwrap();
+    let server = Endpoint::load_from_name_and_path("Server~", &root.join("custom"))
+        .await
+        .unwrap();
+    assert_eq!(server.name(), "server.dhttp.net");
     assert!(alice.ssl().unwrap().ends_with("alice/ssl"));
     assert!(alice.app().unwrap().ends_with("alice/app"));
     assert!(alice.log().unwrap().ends_with("alice/log"));
     assert!(alice.lib().unwrap().ends_with("alice/lib"));
     fs::write(root.join("alice/ssl/stapling.ocsp"), b"invalid").unwrap();
-    assert!(dhttp::load_from(&root.join("alice")).await.is_err());
+    assert!(Endpoint::load_from_path(&root.join("alice")).await.is_err());
     dhttp::init().await.unwrap();
     let socket = Dock::global()
         .ephemeral_socket("127.0.0.1:0".parse().unwrap())
@@ -82,7 +85,9 @@ async fn authenticated_and_anonymous_requests_over_udp() {
         Ok(())
     })
     .unwrap();
-    server.listen(Scope::Loopback).await.unwrap();
+    dhttp::ServerAction::listen(&server, Scope::Loopback)
+        .await
+        .unwrap();
     assert!(
         dquic::QuicEndpointRegistry::global()
             .listener(Some(alice.name()))
@@ -140,7 +145,9 @@ async fn authenticated_and_anonymous_requests_over_udp() {
         res.read_to_string(&mut body).await.unwrap();
         assert_eq!(body, "reverse");
         // A reverse request on our outbound connection is independent of our listener scopes.
-        alice.listen(Scope::Internal).await.unwrap();
+        dhttp::ServerAction::listen(&alice, Scope::Internal)
+            .await
+            .unwrap();
         dhttp::ServerAction::get(&alice, "/back", |_, mut res| async move {
             res.write_all(b"new handler").await?;
             res.shutdown().await?;
@@ -158,7 +165,9 @@ async fn authenticated_and_anonymous_requests_over_udp() {
         let old = ArcH3Endpoint::from(alice.clone());
         old.clone().dismiss();
         let current = ArcH3Endpoint::from(alice.clone());
-        alice.listen(Scope::Loopback).await.unwrap();
+        dhttp::ServerAction::listen(&alice, Scope::Loopback)
+            .await
+            .unwrap();
         old.clone().dismiss();
         assert!(old.listen(Scope::Loopback).is_err());
         assert!(old.get("https://server~:70000/stale").await.is_err());
@@ -166,7 +175,10 @@ async fn authenticated_and_anonymous_requests_over_udp() {
         let _ = delayed.shutdown().await;
         assert!(stale_response.head_ready().await.is_err());
 
-        let (mut req, mut res) = dhttp::get("https://server~/anon").await.unwrap();
+        let (mut req, mut res) = ArcH3Endpoint::anonymous()
+            .get("https://server~/anon")
+            .await
+            .unwrap();
         assert!(req.extension::<LocalAuthority>().unwrap().is_none());
         req.shutdown().await.unwrap();
         body.clear();

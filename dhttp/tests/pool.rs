@@ -24,8 +24,8 @@ async fn crossed_dials_keep_the_peer_with_its_connection() {
     let socket = Dock::global()
         .ephemeral_socket("127.0.0.1:0".parse().unwrap())
         .unwrap();
-    let alice = load_from(&root.join("alice")).await.unwrap();
-    let bob = load_from(&root.join("bob")).await.unwrap();
+    let alice = Endpoint::load_from_path(&root.join("alice")).await.unwrap();
+    let bob = Endpoint::load_from_path(&root.join("bob")).await.unwrap();
     for endpoint in [&alice, &bob] {
         NameServices::global().unwrap().insert(
             endpoint.name(),
@@ -99,7 +99,8 @@ async fn crossed_dials_keep_the_peer_with_its_connection() {
             }
         }
         // Bob must stop lending old connections even when Alice was an anonymous client's server.
-        let (mut req, res) = get("https://alice~/anon").await.unwrap();
+        let anonymous = ArcH3Endpoint::anonymous();
+        let (mut req, res) = anonymous.get("https://alice~/anon").await.unwrap();
         req.shutdown().await.unwrap();
         res.head_ready().await.unwrap();
         assert!(pool::Pool::lookup(None, alice.name()).is_some());
@@ -124,7 +125,7 @@ async fn crossed_dials_keep_the_peer_with_its_connection() {
             .unwrap();
         alice.listen(Scope::Loopback).await.unwrap();
         for (mut req, res) in [
-            get("https://alice~/anon").await.unwrap(),
+            anonymous.get("https://alice~/anon").await.unwrap(),
             ClientAction::get(&bob, "https://alice~/new").await.unwrap(),
         ] {
             req.shutdown().await.unwrap();

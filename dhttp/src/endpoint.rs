@@ -1,83 +1,27 @@
 mod client;
+mod load;
 mod server;
 
 use std::{
     collections::HashMap,
     io,
-    path::Path,
     sync::{Arc, OnceLock, RwLock, RwLockReadGuard},
 };
 
 use derive_more::{Deref, DerefMut};
-use dquic::{
-    ArcQuicEndpoint, CertificateDer, PrivateKeyDer,
-    ddns::DhttpNameExt,
-    qtls::{self, PemObject, UnixTime},
-};
+use dquic::{ArcQuicEndpoint, ddns::DhttpNameExt};
 use h3x::H3Connection;
-use tokio::{
-    fs,
-    io::{AsyncReadExt, AsyncWriteExt},
-};
+use tokio::io::AsyncWriteExt;
 
-pub use client::{ClientAction, execute, get};
+pub use client::ClientAction;
+pub use load::Load;
 pub use server::ServerAction;
 
 use crate::{
-    Endpoint, EndpointExt, Error, H3ErrorCode, LocalAuthority, RemoteAuthority, Result, Scopes,
-    Settings, StatusCode,
+    Endpoint, H3ErrorCode, LocalAuthority, RemoteAuthority, Result, Scopes, Settings, StatusCode,
     pool::{H3Conn, POOLS, Pool},
     router::Router,
-    shortcut,
 };
-
-/// Load a profile from an explicit directory named after its endpoint.
-pub async fn load_from(dir: &Path) -> Result<Arc<Endpoint>> {
-    let name = dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .and_then(DhttpNameExt::full_name)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid endpoint directory"))?;
-    load_credentials(&name, dir).await
-}
-
-async fn load_credentials(name: &str, dir: &Path) -> Result<Arc<Endpoint>> {
-    let ssl = dir.join("ssl");
-    let cert = ssl.join("fullchain.crt");
-    let key = ssl.join("privkey.pem");
-    let staple = ssl.join("stapling.ocsp");
-    let invalid = |path: &Path, error: &dyn std::fmt::Display| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{}: {error}", path.display()),
-        )
-    };
-    let chain = CertificateDer::pem_slice_iter(&fs::read(&cert).await?)
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| invalid(&cert, &e))?;
-    let mut file = fs::File::open(&key).await?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if file.metadata().await?.permissions().mode() & 0o777 != 0o400 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("{} must have mode 0400", key.display()),
-            )
-            .into());
-        }
-    }
-    let mut pem = Vec::new();
-    file.read_to_end(&mut pem).await?;
-    let key = dquic::load_private_key(
-        PrivateKeyDer::from_pem_slice(&pem).map_err(|e| invalid(&key, &e))?,
-    )
-    .map_err(|e| invalid(&key, &e))?;
-    let ocsp = fs::read(&staple).await?;
-    LocalAuthority::from_signing_key(name.into(), chain.clone(), key.clone(), ocsp.clone())?;
-    qtls::validate_ocsp(&ocsp, &chain, UnixTime::now()).map_err(|e| invalid(&staple, &e))?;
-    Ok(Endpoint::new(name, chain, key, ocsp))
-}
 
 #[derive(Deref, DerefMut)]
 struct H3Endpoint {
@@ -259,18 +203,5 @@ impl ArcH3Endpoint {
                 }
             }
         });
-    }
-}
-
-impl EndpointExt for Endpoint {
-    async fn load(name: &str) -> Result<Arc<Self>> {
-        let name = name
-            .full_name()
-            .ok_or_else(|| Error::InvalidRequest("invalid endpoint name".into()))?;
-        load_credentials(&name, &shortcut::profile_dir(&name)?).await
-    }
-
-    async fn listen(self: &Arc<Self>, scopes: impl Into<Scopes> + Send) -> Result<()> {
-        ArcH3Endpoint::from(self.clone()).listen(scopes)
     }
 }
