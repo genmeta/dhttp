@@ -1,3 +1,34 @@
+//! Why DHTTP reads IPv6 address flags before binding UDP sockets.
+//!
+//! DHTTP binds each socket to a specific local IP. For IPv4 we keep one
+//! binding per interface. On a typical LAN, a socket bound to a private IPv4
+//! address can reach local peers directly and Internet peers through NAT.
+//!
+//! For direct IPv6 routes, dquic pairs addresses of the same class. A peer
+//! discovered via its link-local address needs a link-local socket on our
+//! end, even if we already have a global address on that interface. DHTTP
+//! therefore listens on one usable address per class on each interface
+//! where that class is available.
+//!
+//! - GUA (global unicast) provides a candidate route to Internet peers.
+//! - ULA (unique local) serves peers on a privately routed network.
+//! - LLA (link-local) serves peers on the same link. The interface index
+//!   distinguishes identical addresses on different links.
+//! - NLA is DHTTP's name for the node-local loopback address `::1`.
+//!
+//! The address bits identify the class. Choosing a listener within that
+//! class also requires OS state. For example, one interface may list a
+//! stable GUA, a rotating temporary GUA and a new GUA still undergoing
+//! duplicate address detection. Picking the first entry can cause needless
+//! rebinds or select an address that is not ready to use.
+//!
+//! For non-loopback IPv6 addresses, `lookup` translates OS flags into
+//! `Status`. `best_address` excludes `Unusable` candidates and ranks the
+//! rest in order of preference. `Preferred` comes first, `Deprecated` remains
+//! a valid fallback, and `Unknown` is a last resort when flags are unavailable.
+//! Within the same lifetime state, stable addresses outrank temporary ones.
+//! Ties favor the current binding to avoid reopening a healthy socket.
+
 use std::{io, net::Ipv6Addr};
 
 use netwatcher::Interface;

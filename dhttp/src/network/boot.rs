@@ -1,0 +1,64 @@
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+
+use dquic::{Dock, NameServices, RootCerts, dbasis::net::Family, qtls::TlsConfigError};
+use futures::StreamExt;
+use tokio::sync::OnceCell;
+
+use super::Network;
+use crate::{CertificateDer, DHTTP_ROOT_CA_DER, Result};
+
+impl Network {
+    pub(crate) async fn global() -> Result<&'static Arc<Self>> {
+        static NETWORK: OnceCell<Arc<Network>> = OnceCell::const_new();
+        NETWORK
+            .get_or_try_init(|| async {
+                Self::install_root_certs()?;
+                let services = NameServices::global()?;
+                tokio::spawn(Self::join_internet(services, Family::V4));
+                tokio::spawn(Self::join_internet(services, Family::V6));
+
+                let network = Arc::new(Self::default());
+                let watcher = network.launch_netio().await?;
+                tokio::spawn(network.clone().watch_dog(watcher));
+                Ok(network)
+            })
+            .await
+    }
+
+    fn install_root_certs() -> Result<()> {
+        match RootCerts::certificates() {
+            Ok(_) => Ok(()),
+            Err(TlsConfigError::RootCertsNotSet) => {
+                Ok(RootCerts::set([CertificateDer::from(DHTTP_ROOT_CA_DER)])?)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn join_internet(services: &NameServices, family: Family) {
+        let replies = services.resolve("nat.genmeta.net:20002", Some(family), None);
+        let Some(hosts) = std::pin::pin!(replies).next().await else {
+            tracing::warn!(%family, "STUN name resolution failed");
+            return;
+        };
+        if hosts.is_empty() {
+            return;
+        }
+        let nodes = hosts
+            .into_values()
+            .flat_map(HashMap::into_values)
+            .flat_map(|result| result.addresses)
+            .map(|ep| ep.addr());
+        let dock = Dock::global();
+        match family {
+            Family::V4 => dock.bootstrap4(nodes.filter_map(|addr| match addr {
+                SocketAddr::V4(a) => Some(a),
+                _ => None,
+            })),
+            Family::V6 => dock.bootstrap6(nodes.filter_map(|addr| match addr {
+                SocketAddr::V6(a) => Some(a),
+                _ => None,
+            })),
+        }
+    }
+}

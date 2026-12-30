@@ -1,7 +1,6 @@
 //! HTTP/3 over dquic. Initialize the network on the process's long-lived Tokio runtime.
 pub(crate) mod endpoint;
 mod error;
-pub(crate) mod ipv6;
 pub(crate) mod network;
 pub(crate) mod pool;
 pub(crate) mod router;
