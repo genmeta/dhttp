@@ -9,13 +9,13 @@ use std::{
 };
 
 use derive_more::{Deref, DerefMut};
-use dquic::{ArcQuicEndpoint, ddns::DhttpNameExt};
+use dquic::{Accepted, ArcQuicEndpoint, ddns::DhttpNameExt};
 use h3x::H3Connection;
 use tokio::io::AsyncWriteExt;
 
 pub use client::AsClient;
 pub use load::Load;
-use router::Router;
+pub use router::Router;
 pub use server::AsServer;
 
 use crate::{
@@ -110,9 +110,14 @@ impl ArcH3Endpoint {
     }
 
     pub fn listen(&self, scopes: impl Into<Scopes>) -> Result<()> {
+        let quic = self.0.read().unwrap().endpoint.clone();
+        quic.listen(scopes, self.accept_callback())?;
+        Ok(())
+    }
+
+    fn accept_callback(&self) -> impl Fn(Accepted) + Send + Sync + 'static {
         let owner = Arc::downgrade(&self.0);
-        let quic_endpoint = self.0.read().unwrap().endpoint.clone();
-        quic_endpoint.listen(scopes, move |(remote, local, quic)| {
+        move |(remote, local, quic)| {
             let Some(inner) = owner.upgrade() else {
                 return drop(quic.close(H3ErrorCode::NoError.into(), "endpoint dismissed"));
             };
@@ -130,8 +135,7 @@ impl ArcH3Endpoint {
                 Ok(h3) => ArcH3Endpoint(inner).serve(h3, local, remote),
                 Err(error) => drop(quic.close(error.code.into(), &error.reason)),
             }
-        })?;
-        Ok(())
+        }
     }
 
     fn serve(self, h3: H3Conn, local: LocalAuthority, remote: Option<RemoteAuthority>) {
@@ -146,7 +150,7 @@ impl ArcH3Endpoint {
                     return Ok(());
                 }
                 let method = req.method()?;
-                let handle = self.0.read().unwrap().router.get(&method, uri.path());
+                let handle = self.0.read().unwrap().router.lookup(&method, uri.path());
                 let Some(handle) = handle else {
                     res.set_status(StatusCode::NOT_FOUND);
                     res.shutdown().await?;

@@ -1,8 +1,8 @@
 mod support;
 
 use dhttp::{
-    ArcH3Endpoint, AsClient, AsServer, Endpoint, H3EndpointRegistry, Load, Method, Scope, Settings,
-    StatusCode,
+    ArcH3Endpoint, AsClient, AsServer, Endpoint, H3EndpointRegistry, Load, Method, Router, Scope,
+    Settings, StatusCode,
 };
 use dquic::{CertificateDer, Dock, RootCerts, dbasis::EndpointAddr, qtls::PemObject};
 use std::{fs, time::Duration};
@@ -100,19 +100,54 @@ async fn routes_are_live_but_settings_are_per_connection() {
         res.head_ready().await.unwrap();
         assert_eq!(res.status().unwrap(), StatusCode::NOT_FOUND);
 
-        // A zero header budget rejects the next handshake's HTTP requests.
+        let mut router = Router::default();
+        let respond = |status| {
+            move |_, mut res: dhttp::Response<dhttp::Write>| async move {
+                res.set_status(status);
+                res.shutdown().await?;
+                Ok(())
+            }
+        };
+        router.get("/new", respond(StatusCode::OK)).unwrap();
+        router.post("/new", respond(StatusCode::CREATED)).unwrap();
+        router.put("/new", respond(StatusCode::ACCEPTED)).unwrap();
+        router
+            .insert(Method::GET, "/new", respond(StatusCode::NO_CONTENT))
+            .unwrap();
+        assert!(
+            router
+                .insert(Method::GET, "/new?q=1", respond(StatusCode::OK))
+                .is_err()
+        );
+        bob.serve(Scope::Internal, router).await.unwrap();
+        assert!(endpoint.scopes().unwrap().contains(Scope::Internal));
+
+        // The existing connection sees the replacement, including removed routes.
+        for (method, path, status) in [
+            (Method::GET, "/new", StatusCode::NO_CONTENT),
+            (Method::POST, "/new", StatusCode::CREATED),
+            (Method::PUT, "/new", StatusCode::ACCEPTED),
+            (Method::GET, "/item", StatusCode::NOT_FOUND),
+            (Method::POST, "/item", StatusCode::NOT_FOUND),
+            (Method::GET, "/missing", StatusCode::NOT_FOUND),
+        ] {
+            let (mut req, res) = anonymous
+                .execute(method, format!("https://bob~{path}"))
+                .await
+                .unwrap();
+            req.shutdown().await.unwrap();
+            res.head_ready().await.unwrap();
+            assert_eq!(res.status().unwrap(), status, "{path}");
+        }
+
+        // Updating scopes preserves the replacement. Only new connections use the zero budget.
+        bob.listen(Scope::Loopback).await.unwrap();
         endpoint.set_settings(Settings::new(0u32.into(), 0u32.into(), 0u32.into()));
-        AsServer::get(&bob, "/item", |_, mut res| async move {
-            res.set_status(StatusCode::NO_CONTENT);
-            res.shutdown().await?;
-            Ok(())
-        })
-        .unwrap();
-        let (mut req, res) = anonymous.get("https://bob~/item").await.unwrap();
+        let (mut req, res) = anonymous.get("https://bob~/new").await.unwrap();
         req.shutdown().await.unwrap();
         res.head_ready().await.unwrap();
         assert_eq!(res.status().unwrap(), StatusCode::NO_CONTENT);
-        let (mut req, res) = anonymous.get("https://bob~:2/item").await.unwrap();
+        let (mut req, res) = anonymous.get("https://bob~:2/new").await.unwrap();
         let _ = req.shutdown().await;
         assert!(res.head_ready().await.is_err());
     })
