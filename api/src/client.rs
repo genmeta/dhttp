@@ -1,5 +1,5 @@
 use crate::{BodyReader, Error, ErrorCode, Result, UploadBody, lifecycle::Scope};
-use dhttp::{ArcH3Endpoint, ClientAction, Endpoint, Load, ReadResponse, WriteRequest};
+use dhttp::{ArcH3Endpoint, AsClient, Endpoint, Load, ReadResponse, WriteRequest};
 use http_body_util::BodyExt;
 use std::{
     future::Future,

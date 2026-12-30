@@ -16,9 +16,9 @@ macro_rules! server_method {
 }
 
 /// Register HTTP handlers and start listening for incoming connections.
-/// When both action traits are in scope, use `ServerAction::get(&ep, path, handle)`
-/// or `ClientAction::get(&ep, url)`.
-pub trait ServerAction {
+/// When both traits are in scope, use `AsServer::get(&ep, path, handle)`
+/// or `AsClient::get(&ep, url)`.
+pub trait AsServer {
     /// Start or replace the listener. Scopes apply to incoming QUIC connections.
     /// Peers on outbound connections can already call registered HTTP routes.
     fn listen(&self, scopes: impl Into<Scopes> + Send) -> impl Future<Output = Result<()>> + Send;
@@ -41,7 +41,7 @@ pub trait ServerAction {
     server_method!(query, QUERY);
 }
 
-impl ServerAction for Arc<Endpoint> {
+impl AsServer for Arc<Endpoint> {
     async fn listen(&self, scopes: impl Into<Scopes> + Send) -> Result<()> {
         ArcH3Endpoint::from(self.clone()).listen(scopes)
     }

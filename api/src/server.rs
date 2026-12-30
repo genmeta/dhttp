@@ -3,7 +3,7 @@ use crate::{
     lifecycle::{Operation, Scope},
 };
 use dhttp::{
-    ArcH3Endpoint, Method, Read, ReadRequest, Request, Response, ServerAction, Write, WriteResponse,
+    ArcH3Endpoint, AsServer, Method, Read, ReadRequest, Request, Response, Write, WriteResponse,
 };
 use futures::{FutureExt, future::BoxFuture};
 use http_body_util::{BodyExt, StreamBody};

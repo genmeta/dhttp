@@ -64,7 +64,7 @@ cargo test --locked -p dhttp
 ### Rust client
 
 Call `dhttp::init()` once on a Tokio runtime that stays alive until the process
-exits. For anonymous requests, import `ClientAction` and use
+exits. For anonymous requests, import `AsClient` and use
 `dhttp::ArcH3Endpoint::anonymous().get(url).await?`. The local profile
 `~/.dhttp/alice/ssl` contains `fullchain.crt`, `privkey.pem` (Unix mode `0400`)
 and `stapling.ocsp`. Use `DHTTP_HOME` to change the profile root, or
@@ -72,7 +72,7 @@ and `stapling.ocsp`. Use `DHTTP_HOME` to change the profile root, or
 Use `Endpoint::load_from_name_and_path("alice", dir)` when the directory has a different name.
 
 ```rust,no_run
-use dhttp::{ClientAction, Endpoint, Load, RemoteAuthority};
+use dhttp::{AsClient, Endpoint, Load, RemoteAuthority};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::main]
@@ -98,7 +98,7 @@ sender. Anonymous requests have neither identity extension.
 ### Rust listener
 
 ```rust,no_run
-use dhttp::{Endpoint, Load, Scope, ServerAction};
+use dhttp::{AsServer, Endpoint, Load, Scope};
 use tokio::io::AsyncWriteExt;
 
 #[tokio::main]
@@ -125,7 +125,7 @@ Call `dhttp::ArcH3Endpoint::from(bob.clone()).dismiss()` to
 stop listening and remove its registration and local pool. Existing connections
 keep using their original endpoint's routes. After the same name is registered
 again, new connections to it use the new routes. When both traits are in scope, use
-`ClientAction::get(&bob, url).await` and `ServerAction::get(&bob, path, handler)`.
+`AsClient::get(&bob, url).await` and `AsServer::get(&bob, path, handler)`.
 
 Listener scopes apply to inbound QUIC connections. A peer on a connection
 you initiated with a local identity can call your routes even if you never

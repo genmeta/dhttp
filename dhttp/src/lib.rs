@@ -17,7 +17,7 @@ pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 #[cfg(target_os = "android")]
 pub use netwatcher::set_android_context;
 
-pub use endpoint::{ArcH3Endpoint, ClientAction, H3EndpointRegistry, Load, ServerAction};
+pub use endpoint::{ArcH3Endpoint, AsClient, AsServer, H3EndpointRegistry, Load};
 pub use error::{Error, Result};
 pub use shortcut::Shortcut;
 

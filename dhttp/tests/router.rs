@@ -1,8 +1,8 @@
 mod support;
 
 use dhttp::{
-    ArcH3Endpoint, ClientAction, Endpoint, H3EndpointRegistry, Load, Method, Scope, ServerAction,
-    Settings, StatusCode,
+    ArcH3Endpoint, AsClient, AsServer, Endpoint, H3EndpointRegistry, Load, Method, Scope, Settings,
+    StatusCode,
 };
 use dquic::{CertificateDer, Dock, RootCerts, dbasis::EndpointAddr, qtls::PemObject};
 use std::{fs, time::Duration};
@@ -18,13 +18,13 @@ async fn routes_are_live_but_settings_are_per_connection() {
     ])
     .unwrap();
     let bob = Endpoint::load_from_path(&root.join("bob")).await.unwrap();
-    ServerAction::get(&bob, "/item", |_, mut res| async move {
+    AsServer::get(&bob, "/item", |_, mut res| async move {
         res.write_all(b"get").await?;
         res.shutdown().await?;
         Ok(())
     })
     .unwrap();
-    ServerAction::post(&bob, "/item", |_, mut res| async move {
+    AsServer::post(&bob, "/item", |_, mut res| async move {
         res.write_all(b"post").await?;
         res.shutdown().await?;
         Ok(())
@@ -69,7 +69,7 @@ async fn routes_are_live_but_settings_are_per_connection() {
         assert_eq!(res.status().unwrap(), StatusCode::NOT_FOUND);
 
         for path in ["/item/detail", "/item/files/", "/"] {
-            ServerAction::get(&bob, path, move |_, mut res| async move {
+            AsServer::get(&bob, path, move |_, mut res| async move {
                 res.write_all(path.as_bytes()).await?;
                 res.shutdown().await?;
                 Ok(())
@@ -102,7 +102,7 @@ async fn routes_are_live_but_settings_are_per_connection() {
 
         // A zero header budget rejects the next handshake's HTTP requests.
         endpoint.set_settings(Settings::new(0u32.into(), 0u32.into(), 0u32.into()));
-        ServerAction::get(&bob, "/item", |_, mut res| async move {
+        AsServer::get(&bob, "/item", |_, mut res| async move {
             res.set_status(StatusCode::NO_CONTENT);
             res.shutdown().await?;
             Ok(())
