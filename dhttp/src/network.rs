@@ -13,7 +13,7 @@ use dquic::{
 };
 use futures::StreamExt;
 use netwatcher::{AsyncWatch, Interface, Update, async_adapter::Tokio};
-use tokio::sync::OnceCell;
+use tokio::{sync::OnceCell, time::Instant};
 
 use crate::{CertificateDer, DHTTP_ROOT_CA_DER, Result};
 
@@ -24,18 +24,15 @@ pub(crate) struct Network {
     bindings: Mutex<Bindings>,
 }
 
+type Group = (u32, Family);
+
 #[derive(Default)]
 struct Bindings {
     // Dock holds weak references. Keep each socket alive until its own close callback.
     sockets: HashMap<SocketAddr, Arc<UdpSocket>>,
-    current: HashMap<IpAddr, Binding>,
-    joined: HashMap<(u32, Family), IpAddr>,
-}
-
-#[derive(PartialEq, Eq)]
-enum Binding {
-    Bound(SocketAddr),
-    Retrying(tokio::task::Id),
+    current: HashMap<Group, SocketAddr>,
+    pending: HashMap<Group, (IpAddr, Instant)>,
+    joined: HashMap<Group, IpAddr>,
 }
 
 impl Network {
@@ -164,80 +161,99 @@ impl Network {
         let mut bindings = self.bindings.lock().unwrap();
         let mut indices = self.ifindices.write().unwrap();
         let mut groups = HashSet::new();
-        let mut added = Vec::new();
         for ip in changed {
-            if let Some(&(excluded, index)) = choices.get(&ip) {
-                let previous = indices.insert(ip, index);
-                if !excluded {
-                    if previous == Some(index) && bindings.current.contains_key(&ip) {
-                        continue;
-                    }
-                    added.push(ip);
-                    groups.insert((index, ip.family()));
-                }
-            } else {
-                indices.remove(&ip);
+            if let Some(old) = indices.remove(&ip) {
+                groups.insert((old, ip.family()));
             }
-            // Stop retries and update mDNS, but keep the socket until Dock reports its closure.
-            if let Some(Binding::Bound(addr)) = bindings.current.remove(&ip) {
-                groups.insert((bindings.sockets[&addr].ifindex(), ip.family()));
+            if let Some(&(_, index)) = choices.get(&ip) {
+                indices.insert(ip, index);
+                groups.insert((index, ip.family()));
             }
         }
+        // An unchanged IP may belong to an interface outside this update.
+        choices.retain(|ip, (_, index)| indices.get(ip) == Some(index));
         drop(indices);
-        for ip in added {
-            self.bind(&mut bindings, ip);
-        }
-        for (index, family) in groups {
-            self.sync_mdns(&mut bindings, index, family);
+
+        for key @ (index, family) in groups {
+            let existing = bindings
+                .current
+                .get(&key)
+                .map(SocketAddr::ip)
+                .or_else(|| bindings.pending.get(&key).map(|&(ip, _)| ip));
+            if existing.is_some_and(|ip| choices.get(&ip) == Some(&(false, index))) {
+                continue;
+            }
+            let next = choices
+                .iter()
+                .filter(|(ip, choice)| **choice == (false, index) && ip.family() == family)
+                .map(|(&ip, _)| ip)
+                .min_by_key(|&ip| {
+                    let private = match ip {
+                        IpAddr::V4(a) => a.is_private(),
+                        IpAddr::V6(a) => a.is_unique_local(),
+                    };
+                    (!private, ip)
+                });
+            // Old sockets stay alive until Dock reports their closure.
+            bindings.current.remove(&key);
+            bindings.pending.remove(&key);
+            if let Some(ip) = next
+                && !bindings.try_bind(ip)
+            {
+                self.recover(&mut bindings, key, ip);
+            }
+            self.sync_mdns(&mut bindings, key);
         }
     }
 
     fn on_closed(self: &Arc<Self>, addr: SocketAddr, cause: io::Error) {
         let mut bindings = self.bindings.lock().unwrap();
-        if Dock::global().find_socket(addr).is_some() {
-            return;
-        }
         let Some(socket) = bindings.sockets.remove(&addr) else {
             return;
         };
-        if bindings.current.get(&addr.ip()) != Some(&Binding::Bound(addr)) {
+        let key = (socket.ifindex(), addr.family());
+        if bindings.current.get(&key) != Some(&addr) {
             return;
         }
+        bindings.current.remove(&key);
         tracing::warn!(%addr, %cause, "UDP socket closed");
-        self.bind(&mut bindings, addr.ip());
-        self.sync_mdns(&mut bindings, socket.ifindex(), addr.family());
+        self.recover(&mut bindings, key, addr.ip());
+        self.sync_mdns(&mut bindings, key);
     }
 
-    fn bind(self: &Arc<Self>, bindings: &mut Bindings, ip: IpAddr) {
-        if bindings.try_bind(ip).is_some() {
-            return;
-        }
+    fn recover(self: &Arc<Self>, bindings: &mut Bindings, key: Group, ip: IpAddr) {
+        let delay = Duration::from_secs(3);
+        let mut next = Instant::now() + delay;
+        bindings.pending.insert(key, (ip, next));
         let network = self.clone();
-        let task = tokio::spawn(async move {
+        tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep_until(next).await;
                 let mut bindings = network.bindings.lock().unwrap();
-                if bindings.current.get(&ip) != Some(&Binding::Retrying(tokio::task::id())) {
+                // A removed and re-added IP has its own recovery deadline.
+                if bindings.pending.get(&key) != Some(&(ip, next)) {
                     return;
                 }
-                if let Some(index) = bindings.try_bind(ip) {
-                    network.sync_mdns(&mut bindings, index, ip.family());
+                if bindings.try_bind(ip) {
+                    bindings.pending.remove(&key);
+                    network.sync_mdns(&mut bindings, key);
                     return;
                 }
+                next = Instant::now() + delay;
+                bindings.pending.insert(key, (ip, next));
             }
         });
-        bindings.current.insert(ip, Binding::Retrying(task.id()));
     }
 
-    fn sync_mdns(self: &Arc<Self>, bindings: &mut Bindings, index: u32, family: Family) {
-        if let Err(e) = bindings.sync_mdns(index, family) {
-            tracing::warn!(%index, "cannot update mDNS: {e}");
+    fn sync_mdns(self: &Arc<Self>, bindings: &mut Bindings, key: Group) {
+        if let Err(e) = bindings.sync_mdns(key) {
+            tracing::warn!(?key, "cannot update mDNS: {e}");
             let network = self.clone();
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     let mut bindings = network.bindings.lock().unwrap();
-                    if bindings.sync_mdns(index, family).is_ok() {
+                    if bindings.sync_mdns(key).is_ok() {
                         return;
                     }
                 }
@@ -247,37 +263,23 @@ impl Network {
 }
 
 impl Bindings {
-    fn try_bind(&mut self, ip: IpAddr) -> Option<u32> {
-        let socket = Dock::global()
-            .use_socket(SocketAddr::new(ip, 0))
-            .inspect_err(|e| tracing::warn!(%ip, "cannot bind UDP socket: {e}"))
-            .ok()?;
-        let index = socket.ifindex();
-        self.current.insert(ip, Binding::Bound(socket.address()));
+    fn try_bind(&mut self, ip: IpAddr) -> bool {
+        let socket = match Dock::global().use_socket(SocketAddr::new(ip, 0)) {
+            Ok(socket) => socket,
+            Err(e) => {
+                tracing::warn!(%ip, "cannot bind UDP socket: {e}");
+                return false;
+            }
+        };
+        self.current
+            .insert((socket.ifindex(), ip.family()), socket.address());
         self.sockets.insert(socket.address(), socket);
-        Some(index)
+        true
     }
 
-    fn sync_mdns(&mut self, index: u32, family: Family) -> io::Result<()> {
-        let key = (index, family);
-        let next = self
-            .current
-            .values()
-            .filter_map(|binding| match binding {
-                Binding::Bound(addr) => self.sockets.get(addr),
-                Binding::Retrying(_) => None,
-            })
-            .filter(|s| s.ifindex() == index && s.address().family() == family)
-            .map(|s| s.address().ip())
-            .min_by_key(|ip| {
-                (
-                    !match ip {
-                        IpAddr::V4(a) => a.is_private(),
-                        IpAddr::V6(a) => a.is_unique_local(),
-                    },
-                    *ip,
-                )
-            });
+    fn sync_mdns(&mut self, key: Group) -> io::Result<()> {
+        let (index, _) = key;
+        let next = self.current.get(&key).map(SocketAddr::ip);
         let old = self.joined.get(&key).copied();
         if old == next {
             return Ok(());

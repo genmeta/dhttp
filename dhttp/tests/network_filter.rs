@@ -118,12 +118,27 @@ async fn interface_changes_update_the_factory_and_only_rebind_affected_addresses
     let loopback = HashMap::from([(index, nic.clone())]);
     let mut other = nic.clone();
     other.index += 1;
+    let link_local = IpRecord {
+        ip: "169.254.1.2".parse().unwrap(),
+        prefix_len: 16,
+    };
+    other.ips.push(link_local.clone());
+    let mut third = other.clone();
+    third.index += 1;
+    third.ips = vec![link_local];
     let mut update = Update {
         is_initial: false,
         interfaces: HashMap::from([(index, nic), (other.index, other.clone())]),
         diff: UpdateDiff::default(),
     };
     update.diff.added.insert(other.index, other);
+    network.apply(&update);
+    assert_eq!(sockets().len(), 1);
+
+    // Only the last two interfaces share this update. The first still owns 127.0.0.1.
+    update.diff = UpdateDiff::default();
+    update.interfaces.insert(third.index, third.clone());
+    update.diff.added.insert(third.index, third);
     network.apply(&update);
     assert_eq!(sockets().len(), 1);
     assert!(Arc::ptr_eq(&old, &binding().unwrap()));
@@ -147,9 +162,11 @@ async fn interface_changes_update_the_factory_and_only_rebind_affected_addresses
     assert_ne!(old.address(), new.address());
     assert_eq!(probe(), index + 1);
     let old_addr = old.address();
+    let old_socket = Arc::downgrade(&old);
     drop(old);
     assert!(dock.find_socket(old_addr).is_some());
     dock.recycle(old_addr, io::ErrorKind::NetworkDown.into());
+    assert!(old_socket.upgrade().is_none());
     assert_eq!(sockets().len(), 1);
     assert!(Arc::ptr_eq(&new, &binding().unwrap()));
 
@@ -190,7 +207,7 @@ async fn interface_changes_update_the_factory_and_only_rebind_affected_addresses
     assert!(binding().is_none());
     dock.with_socket_factory(Arc::new(move |addr| dquic::UdpSocket::bind(addr, index)));
     // No watch_dog is running and there is no new interface snapshot.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(Duration::from_millis(3100)).await;
     let recovered = binding().unwrap();
     network.apply(&added);
     assert_eq!(sockets().len(), 1);
@@ -202,7 +219,7 @@ async fn interface_changes_update_the_factory_and_only_rebind_affected_addresses
     tokio::time::sleep(Duration::from_millis(500)).await;
     network.apply(&added);
     dock.with_socket_factory(Arc::new(move |addr| dquic::UdpSocket::bind(addr, index)));
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(2600)).await;
     assert!(binding().is_none());
     tokio::time::sleep(Duration::from_millis(500)).await;
     let previous = binding().unwrap();
@@ -212,4 +229,41 @@ async fn interface_changes_update_the_factory_and_only_rebind_affected_addresses
     assert_eq!(sockets().len(), 2);
     dock.recycle(previous.address(), io::ErrorKind::NetworkDown.into());
     assert_eq!(sockets().len(), 1);
+
+    // Another IPv4 address on the same interface should not open a second socket.
+    let extra_ip = "127.0.0.2".parse().unwrap();
+    let extra = IpRecord {
+        ip: extra_ip,
+        prefix_len: 8,
+    };
+    let mut update = added;
+    update.diff = UpdateDiff::default();
+    let nic = update.interfaces.get_mut(&index).unwrap();
+    nic.ips.push(extra.clone());
+    let diff = update.diff.modified.entry(index).or_default();
+    diff.addrs_added.push(extra);
+    let (tx, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    dock.with_socket_factory(Arc::new(move |addr| {
+        tx.send(addr.ip()).unwrap();
+        Err(io::ErrorKind::AddrNotAvailable.into())
+    }));
+    network.apply(&update);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(attempts.try_recv().is_err());
+    assert_eq!(sockets().len(), 1);
+
+    // Losing the original IP while recovery sleeps selects its replacement immediately.
+    dock.recycle(
+        binding().unwrap().address(),
+        io::ErrorKind::NetworkDown.into(),
+    );
+    let removed_ip = update.interfaces.get_mut(&index).unwrap().ips.remove(0);
+    let diff = update.diff.modified.get_mut(&index).unwrap();
+    diff.addrs_added.clear();
+    diff.addrs_removed.push(removed_ip);
+    network.apply(&update);
+    assert_eq!(attempts.try_recv().unwrap(), extra_ip);
+    tokio::time::sleep(Duration::from_millis(3100)).await;
+    assert_eq!(attempts.try_recv().unwrap(), extra_ip);
+    assert!(attempts.try_recv().is_err());
 }

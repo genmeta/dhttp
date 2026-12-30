@@ -4,7 +4,7 @@
 
 本方案以 dquic 的 `a110877a`、h3x 的 `bce9c88` 和待适配的 dhttp `c5814a8` 为基线。应用回到前台或系统唤醒时，无需主动刷新网络。
 
-**当前适配进度。** dhttp 根据 netwatcher 的增量事件绑定新增地址，Dock 负责收包、路由登记、回收和 STUN。`Network::join_internet` 通过 NameServices 分别解析 IPv4 和 IPv6 节点。任一地址族取得结果后，Dock 就能在该族已有的 socket 上启动探测。UDP 绑定或 mDNS 加退组失败时，dhttp 每隔一秒重试失败的操作，保留健康的绑定。请求总期限与真机验收仍属于后续工作。
+**当前适配进度。** dhttp 根据 netwatcher 的增量事件更新绑定，Dock 负责收包、路由登记、回收和 STUN。`Network::join_internet` 通过 NameServices 分别解析 IPv4 和 IPv6 节点。任一地址族取得结果后，Dock 就能在该族已有的 socket 上启动探测。UDP 绑定失败时，dhttp 每隔三秒重试。mDNS 加退组失败时，每隔一秒重试。请求总期限与真机验收仍属于后续工作。
 
 ## 1. 先让 dhttp 对接现有上游
 
@@ -17,9 +17,9 @@
 | 观察到的事件 | 动作 |
 | --- | --- |
 | 普通回前台、系统唤醒、短时离线后上线 | 网卡变化由 netwatcher 通知维护任务。原绑定仍可用时继续使用，已有流照常收发。 |
-| 新增网卡或地址 | 对新增地址建立绑定。mDNS 跟随有效网卡，DDNS 发布最新可用地址并维持已有续租。监听范围和身份校验继续按端点配置执行。 |
+| 新增网卡或地址 | 每张网卡的 IPv4、IPv6 各维护一个当前绑定。原地址仍可用时沿用原绑定，首次选择时优先私有地址。mDNS 跟随成功绑定的地址。 |
 | 网卡地址消失 | dhttp 更新网卡映射和 mDNS 组播，停止该地址的绑定重试。旧 socket 在 Dock 回收前仍保留在地址簿中。同一 IP 对应多个端口时，mDNS 可能返回端口号较小的旧地址。 |
-| Dock 调用 `on_socket_closed(bound_addr)` | 回调按 IP 和端口释放对应 socket 的引用。只有当前绑定关闭才立即重绑，失败后延时重试该 IP。 |
+| Dock 调用 `on_socket_closed(bound_addr, cause)` | Dock 同步撤销登记并通知 Network。若关闭的是当前绑定，Network 移除该记录并启动一个恢复任务。任务等待三秒后尝试重绑，成功后登记新端口。旧端口的迟到回调只释放对应的 socket 引用。 |
 | 单次 STUN 失败或公网映射撤销 | 交给 Dock 维护映射。局域网绑定和可用 H3 连接继续工作。一次业务发包失败也可能只导致 QUIC 退役一条路径，维护任务不能假定之后一定有 socket 关闭回调。 |
 
 静默失联仍由 QUIC 路径验证和超时检测。网卡快照刷新完成后，旧路径也可能需要等待协议层判定可达性。[QUIC 路径验证](../../dquic/qtransport/src/path/set.rs)
