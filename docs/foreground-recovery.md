@@ -1,25 +1,25 @@
 # DHTTP 回前台与连接池恢复方案
 
-目标是在应用回前台时继续健康的上传、下载和订阅，让新请求在自己的期限内得到响应或具体错误。平台只上报生命周期和网卡事件。连接选择、取消和安全的建连重试都在通信库内完成。
+目标是在应用回前台时继续健康的上传、下载和订阅，让新请求在自己的期限内得到响应或具体错误。网卡监听、绑定重试、连接选择和取消都在通信库内完成。
 
-本方案以 dquic 的 `a110877a`、h3x 的 `bce9c88` 和待适配的 dhttp `c5814a8` 为基线。建议前台恢复和伴随的电源唤醒通知都进入一次增量刷新，避免同一次恢复被第二个事件升级成全量断连。本方案描述待实施行为。
+本方案以 dquic 的 `a110877a`、h3x 的 `bce9c88` 和待适配的 dhttp `c5814a8` 为基线。应用回到前台或系统唤醒时，无需主动刷新网络。
 
-**当前适配进度。** dhttp 根据 netwatcher 快照管理网卡绑定，Dock 负责收包、路由登记、回收和 STUN。同族 STUN 节点晚到时，Dock 在原 socket 上启动探测。前台和唤醒入口都做增量刷新，仍可用的绑定和连接池跨刷新存续。请求总期限、产品事件接线与真机验收仍属于后续工作。
+**当前适配进度。** dhttp 根据 netwatcher 快照管理网卡绑定，Dock 负责收包、路由登记、回收和 STUN。`Network::bootstrap` 通过 NameServices 分别解析 IPv4 和 IPv6 节点。任一地址族取得结果后，Dock 就能在该族已有的 socket 上启动探测。UDP 绑定或 mDNS 加退组失败时，dhttp 每隔一秒重试失败的操作，保留健康的绑定。请求总期限与真机验收仍属于后续工作。
 
 ## 1. 先让 dhttp 对接现有上游
 
 - 适配上游 `qdns` 的查询和发布接口，替换指向旧 `qresolve` 的路径依赖，核对 SDK 的显式 peers、系统解析和 H3 DNS 自举。STUN 节点按地址族交给 `bootstrap4/6`。本地绑定可先收发，Dock 取得同族 agent 后在原 socket 上启动探测。公网状态以实际发现的映射为准，首探失败后的恢复仍需单独验证。[qdns](../../dquic/qdns/src/lib.rs) · [Dock](../../dquic/qprotocol/src/dock.rs)
-- 去掉 dhttp 对已撤回接口 `ConnectionSet`、`track_connections`、`close_reason`、`SocketBinding`、`bind_interface` 和 `on_socket_error` 的依赖。每个进程的 `DhttpNetwork` 持有一个长期使用的 `h3x::Pool`。前台、电源和网卡事件共用网卡维护任务；迁移已有 `restart_after_wake()` 调用者到增量刷新入口，并更新原本期待上传中断的测试。[当前 dhttp 实现](../dhttp/src/network.rs)
+- 去掉 dhttp 对已撤回接口 `ConnectionSet`、`track_connections`、`close_reason`、`SocketBinding`、`bind_interface` 和 `on_socket_error` 的依赖。每个进程的 `DhttpNetwork` 持有一个长期使用的 `h3x::Pool`。`watch_dog` 只处理网卡变化。绑定失败的 IP 独立重试，地址移除时停止。[当前 dhttp 实现](../dhttp/src/network.rs)
 - `Network` 从 netwatcher 快照维护所有本地 IP 到 ifindex 的映射。Dock 的常驻和临时 socket 都按本地 IP 查询网卡，查不到时由系统选路。同一 IP 属于多张网卡时，优先选取通过过滤的最小 ifindex，每个 IP 只保留一个常驻绑定。
 
 ## 2. 一次回前台如何处理
 
 | 观察到的事件 | 动作 |
 | --- | --- |
-| 普通回前台、系统唤醒、短时离线后上线 | 平台把通知送到实际持有 DHTTP 网络的进程。同一轮只刷新一次，重新枚举网卡。原绑定仍登记且属于同一 socket 实例时继续使用；已有流照常收发。 |
+| 普通回前台、系统唤醒、短时离线后上线 | 网卡变化由 netwatcher 通知维护任务。原绑定仍可用时继续使用，已有流照常收发。 |
 | 新增网卡或地址 | 对新增地址建立绑定。mDNS 跟随有效网卡，DDNS 发布最新可用地址并维持已有续租。监听范围和身份校验继续按端点配置执行。 |
 | 网卡地址消失 | dhttp 通过 `recycle_socket` 移除对应实例。Dock 停止收包和 STUN，撤销地址簿与协议登记。 |
-| Dock 调用 `on_socket_closed(bound_addr)` | 回调唤醒维护任务。任务用最近的网卡快照和 Dock 当前登记补齐缺失绑定，绑定失败时每秒重试。迟到的回调只触发核对，已登记的替代实例继续使用。 |
+| Dock 调用 `on_socket_closed(bound_addr)` | 回调立即尝试重绑仍由 dhttp 持有的地址，失败后延时重试该 IP。迟到的回调不会替换已登记的新实例。 |
 | 单次 STUN 失败或公网映射撤销 | 交给 Dock 维护映射。局域网绑定和可用 H3 连接继续工作。一次业务发包失败也可能只导致 QUIC 退役一条路径，维护任务不能假定之后一定有 socket 关闭回调。 |
 
 静默失联仍由 QUIC 路径验证和超时检测。网卡快照刷新完成后，旧路径也可能需要等待协议层判定可达性。[QUIC 路径验证](../../dquic/qtransport/src/path/set.rs)

@@ -2,7 +2,8 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    sync::{Arc, Mutex, RwLock},
+    time::Duration,
 };
 
 use dquic::{
@@ -10,96 +11,49 @@ use dquic::{
     dbasis::net::{AddrFamily, Family},
     qtls::TlsConfigError,
 };
+use futures::StreamExt;
 use netwatcher::{AsyncWatch, Interface, UpdateDiff, async_adapter::Tokio};
-use tokio::{sync::OnceCell, task::JoinHandle};
+use tokio::{sync::OnceCell, task::JoinSet};
 
-use crate::{CertificateDer, DHTTP_ROOT_CA_DER, Error, H3EndpointRegistry, Result};
-
-static WATCHER: OnceLock<Mutex<Option<JoinHandle<()>>>> = OnceLock::new();
+use crate::{CertificateDer, DHTTP_ROOT_CA_DER, H3EndpointRegistry, Result};
 
 #[derive(Default)]
 pub(crate) struct Network {
     // Dock calls the factory synchronously while we hold the bindings lock.
     ifindices: RwLock<HashMap<IpAddr, u32>>,
     bindings: Mutex<Bindings>,
+    tasks: Mutex<JoinSet<()>>,
 }
 
 #[derive(Default)]
 struct Bindings {
     selected: HashMap<u32, Vec<IpAddr>>,
-    sockets: HashMap<SocketAddr, Arc<UdpSocket>>,
+    // On failure only the task that reserved this IP may retry it.
+    sockets: HashMap<IpAddr, std::result::Result<Arc<UdpSocket>, tokio::task::Id>>,
     joined: HashMap<(u32, Family), IpAddr>,
 }
 
-pub async fn refresh() -> Result<()> {
-    let watcher = WATCHER.get().ok_or(Error::NetworkNotInitialized)?;
-    let network = Network::global().await?;
-    let watcher = watcher.lock().unwrap();
-    if watcher.is_none() {
-        return Err(Error::Stopped);
-    }
-    network.apply(
-        &netwatcher::list_interfaces().map_err(io::Error::other)?,
-        None,
-    );
-    Ok(())
-}
-
-/// Stop listening and release only the bindings owned by dhttp.
-pub async fn shutdown() -> Result<()> {
-    let Some(watcher) = WATCHER.get() else {
-        return Ok(());
-    };
-    let network = Network::global().await?;
-    let Some(task) = watcher.lock().unwrap().take() else {
-        return Ok(());
-    };
-    task.abort();
-    let _ = task.await;
-    H3EndpointRegistry::global().clear();
-    Dock::global().on_socket_closed(Arc::new(|_, _| {}));
-    network.apply(&HashMap::new(), None);
-    Ok(())
-}
-
 impl Network {
-    pub(crate) async fn global() -> Result<&'static Arc<Self>> {
+    pub(crate) async fn global(init: bool) -> Result<Option<&'static Arc<Self>>> {
         static NETWORK: OnceCell<Arc<Network>> = OnceCell::const_new();
+        if !init {
+            return Ok(NETWORK.get());
+        }
         NETWORK
             .get_or_try_init(|| async {
                 Self::install_root_certs()?;
-                NameServices::global()?;
+                let services = NameServices::global()?;
                 let network = Arc::new(Self::default());
                 let watcher = network.launch_netio().await?;
-                let task = tokio::spawn(network.clone().watch_dog(watcher));
-                let watcher = WATCHER.get_or_init(|| Mutex::new(Some(task)));
-                let dock = Dock::global();
-                tokio::spawn(async {
-                    match tokio::net::lookup_host("nat.genmeta.net:20002").await {
-                        Ok(addrs) => {
-                            let mut v4 = Vec::new();
-                            let mut v6 = Vec::new();
-                            for addr in addrs {
-                                match addr {
-                                    SocketAddr::V4(a) => v4.push(a),
-                                    SocketAddr::V6(a) => v6.push(a),
-                                }
-                            }
-                            if watcher.lock().unwrap().is_some() {
-                                if !v4.is_empty() {
-                                    dock.bootstrap4(v4);
-                                }
-                                if !v6.is_empty() {
-                                    dock.bootstrap6(v6);
-                                }
-                            }
-                        }
-                        Err(e) => tracing::warn!("STUN bootstrap failed: {e}"),
-                    }
-                });
+                let mut tasks = network.tasks.lock().unwrap();
+                tasks.spawn(network.clone().watch_dog(watcher));
+                tasks.spawn(Self::bootstrap(services, Family::V4));
+                tasks.spawn(Self::bootstrap(services, Family::V6));
+                drop(tasks);
                 Ok(network)
             })
             .await
+            .map(Some)
     }
 
     fn install_root_certs() -> Result<()> {
@@ -109,6 +63,33 @@ impl Network {
                 Ok(RootCerts::set([CertificateDer::from(DHTTP_ROOT_CA_DER)])?)
             }
             Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn bootstrap(services: &NameServices, family: Family) {
+        let replies = services.resolve("nat.genmeta.net:20002", Some(family), None);
+        let Some(hosts) = std::pin::pin!(replies).next().await else {
+            tracing::warn!(%family, "STUN name resolution failed");
+            return;
+        };
+        if hosts.is_empty() {
+            return;
+        }
+        let nodes = hosts
+            .into_values()
+            .flat_map(HashMap::into_values)
+            .flat_map(|result| result.addresses)
+            .map(|ep| ep.addr());
+        let dock = Dock::global();
+        match family {
+            Family::V4 => dock.bootstrap4(nodes.filter_map(|addr| match addr {
+                SocketAddr::V4(a) => Some(a),
+                _ => None,
+            })),
+            Family::V6 => dock.bootstrap6(nodes.filter_map(|addr| match addr {
+                SocketAddr::V6(a) => Some(a),
+                _ => None,
+            })),
         }
     }
 
@@ -132,7 +113,7 @@ impl Network {
         }));
         let network = self.clone();
         dock.on_socket_closed(Arc::new(move |addr, cause| {
-            network.bindings.lock().unwrap().on_closed(addr, cause);
+            network.on_closed(addr, cause);
         }));
         self.apply(&initial.interfaces, Some(&initial.diff));
         Ok(watcher)
@@ -156,18 +137,92 @@ impl Network {
         indices
     }
 
-    pub(crate) fn apply(&self, interfaces: &HashMap<u32, Interface>, diff: Option<&UpdateDiff>) {
+    pub(crate) fn apply(
+        self: &Arc<Self>,
+        interfaces: &HashMap<u32, Interface>,
+        diff: Option<&UpdateDiff>,
+    ) {
         let mut bindings = self.bindings.lock().unwrap();
-        let wanted = bindings.select(interfaces, diff);
+        let mut wanted = bindings.select(interfaces, diff);
         let mut indices = Self::indices(interfaces);
         indices.extend(&wanted);
         *self.ifindices.write().unwrap() = indices;
-        let retired = bindings.update(wanted);
+        let retired = bindings.retire(&mut wanted);
+        let mut groups: HashSet<_> = retired
+            .iter()
+            .map(|s| (s.ifindex(), s.address().family()))
+            .collect();
+        for (ip, index) in wanted {
+            self.bind(&mut bindings, ip);
+            groups.insert((index, ip.family()));
+        }
+        for (index, family) in groups {
+            self.sync_mdns(&mut bindings, index, family);
+        }
         // recycle invokes on_closed synchronously.
         drop(bindings);
         for socket in retired {
             Dock::global().recycle(socket.address(), io::ErrorKind::AddrNotAvailable.into());
         }
+    }
+
+    fn on_closed(self: &Arc<Self>, addr: SocketAddr, cause: io::Error) {
+        let mut bindings = self.bindings.lock().unwrap();
+        let Some(Ok(old)) = bindings.sockets.get(&addr.ip()) else {
+            return;
+        };
+        if old.address() != addr || Dock::global().find_socket(addr).is_some() {
+            return;
+        }
+        let index = old.ifindex();
+        tracing::warn!(%addr, %cause, "UDP socket closed");
+        self.bind(&mut bindings, addr.ip());
+        self.sync_mdns(&mut bindings, index, addr.family());
+    }
+
+    fn bind(self: &Arc<Self>, bindings: &mut Bindings, ip: IpAddr) {
+        if bindings.try_bind(ip).is_some() {
+            return;
+        }
+        let network = self.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let mut bindings = network.bindings.lock().unwrap();
+                if !matches!(bindings.sockets.get(&ip), Some(Err(id)) if *id == tokio::task::id()) {
+                    return;
+                }
+                if let Some(index) = bindings.try_bind(ip) {
+                    network.sync_mdns(&mut bindings, index, ip.family());
+                    return;
+                }
+            }
+        });
+        bindings.sockets.insert(ip, Err(task.id()));
+    }
+
+    fn sync_mdns(self: &Arc<Self>, bindings: &mut Bindings, index: u32, family: Family) {
+        if let Err(e) = bindings.sync_mdns(index, family) {
+            tracing::warn!(%index, "cannot update mDNS: {e}");
+            let network = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let mut bindings = network.bindings.lock().unwrap();
+                    if bindings.selected.is_empty() || bindings.sync_mdns(index, family).is_ok() {
+                        return;
+                    }
+                }
+            });
+        }
+    }
+
+    pub(crate) async fn shutdown(self: &Arc<Self>) {
+        let mut tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
+        tasks.shutdown().await;
+        H3EndpointRegistry::global().clear();
+        Dock::global().on_socket_closed(Arc::new(|_, _| {}));
+        self.apply(&HashMap::new(), None);
     }
 }
 
@@ -197,64 +252,38 @@ impl Bindings {
         wanted
     }
 
-    fn update(&mut self, mut wanted: HashMap<IpAddr, u32>) -> Vec<Arc<UdpSocket>> {
-        let retired = self
-            .sockets
-            .extract_if(|addr, s| {
-                if wanted.get(&addr.ip()) != Some(&s.ifindex()) {
+    fn retire(&mut self, wanted: &mut HashMap<IpAddr, u32>) -> Vec<Arc<UdpSocket>> {
+        self.sockets
+            .extract_if(|ip, socket| {
+                let Some(index) = wanted.get(ip) else {
+                    return true;
+                };
+                if socket.as_ref().is_ok_and(|s| s.ifindex() != *index) {
                     return true;
                 }
-                wanted.remove(&addr.ip());
+                wanted.remove(ip);
                 false
             })
-            .map(|(_, s)| s)
-            .collect();
-        for ip in wanted.into_keys() {
-            self.bind(ip);
-        }
-        let groups: HashSet<_> = self
-            .joined
-            .keys()
-            .copied()
-            .chain(
-                self.sockets
-                    .values()
-                    .map(|s| (s.ifindex(), s.address().family())),
-            )
-            .collect();
-        for (index, family) in groups {
-            self.sync_mdns(index, family);
-        }
-        retired
+            .filter_map(|(_, s)| s.ok())
+            .collect()
     }
 
-    fn on_closed(&mut self, addr: SocketAddr, cause: io::Error) {
-        if Dock::global().find_socket(addr).is_some() {
-            return;
-        }
-        let Some(old) = self.sockets.remove(&addr) else {
-            return;
-        };
-        let index = old.ifindex();
-        tracing::warn!(%addr, %cause, "UDP socket closed");
-        self.bind(addr.ip());
-        self.sync_mdns(index, addr.family());
+    fn try_bind(&mut self, ip: IpAddr) -> Option<u32> {
+        let socket = Dock::global()
+            .use_socket(SocketAddr::new(ip, 0))
+            .inspect_err(|e| tracing::warn!(%ip, "cannot bind UDP socket: {e}"))
+            .ok()?;
+        let index = socket.ifindex();
+        self.sockets.insert(ip, Ok(socket));
+        Some(index)
     }
 
-    fn bind(&mut self, ip: IpAddr) {
-        match Dock::global().use_socket(SocketAddr::new(ip, 0)) {
-            Ok(socket) => {
-                self.sockets.insert(socket.address(), socket);
-            }
-            Err(e) => tracing::warn!(%ip, "cannot bind UDP socket: {e}"),
-        }
-    }
-
-    fn sync_mdns(&mut self, index: u32, family: Family) {
+    fn sync_mdns(&mut self, index: u32, family: Family) -> io::Result<()> {
         let key = (index, family);
         let next = self
             .sockets
             .values()
+            .flatten()
             .filter(|s| s.ifindex() == index && s.address().family() == family)
             .map(|s| s.address().ip())
             .min_by_key(|ip| {
@@ -268,30 +297,18 @@ impl Bindings {
             });
         let old = self.joined.get(&key).copied();
         if old == next {
-            return;
+            return Ok(());
         }
-        let mdns = match NameServices::global() {
-            Ok(services) => services.mdns(),
-            Err(e) => {
-                tracing::warn!(%index, "cannot access mDNS: {e}");
-                return;
-            }
-        };
+        let mdns = NameServices::global()?.mdns();
         if let Some(ip) = old {
-            if let Err(e) = mdns.leave(index, ip) {
-                tracing::warn!(%index, %ip, "cannot leave mDNS: {e}");
-                return;
-            }
+            mdns.leave(index, ip)?;
             self.joined.remove(&key);
         }
         if let Some(ip) = next {
-            match mdns.join(index, ip) {
-                Ok(()) => {
-                    self.joined.insert(key, ip);
-                }
-                Err(e) => tracing::warn!(%index, %ip, "cannot join mDNS: {e}"),
-            }
+            mdns.join(index, ip)?;
+            self.joined.insert(key, ip);
         }
+        Ok(())
     }
 }
 

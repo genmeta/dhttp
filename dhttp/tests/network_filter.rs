@@ -5,7 +5,7 @@ pub use implementation::*;
 
 use dquic::{Dock, RootCerts};
 use netwatcher::{Interface, InterfaceDiff, IpRecord, UpdateDiff};
-use std::{collections::HashMap, net::IpAddr, sync::Arc};
+use std::{collections::HashMap, io, net::IpAddr, sync::Arc, time::Duration};
 
 fn selected(name: &str, records: &[&str]) -> Vec<IpAddr> {
     let nic = Interface {
@@ -80,7 +80,7 @@ fn keep_dual_stack_unicast_and_loopback_only() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn interface_changes_update_the_factory_and_only_rebind_affected_addresses() {
     RootCerts::set([CertificateDer::from(DHTTP_ROOT_CA_DER)]).unwrap();
     NameServices::global().unwrap();
@@ -144,13 +144,25 @@ async fn interface_changes_update_the_factory_and_only_rebind_affected_addresses
     network.apply(&HashMap::new(), None);
     assert_eq!(probe(), 0);
 
-    dock.with_socket_factory(Arc::new(|_| {
-        Err(std::io::ErrorKind::AddrNotAvailable.into())
-    }));
+    dock.with_socket_factory(Arc::new(|_| Err(io::ErrorKind::AddrNotAvailable.into())));
     network.apply(&loopback, None);
     assert!(binding().is_none());
     dock.with_socket_factory(Arc::new(move |addr| dquic::UdpSocket::bind(addr, index)));
+    // No watch_dog is running and there is no new interface snapshot.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let recovered = binding().unwrap();
     network.apply(&loopback, Some(&UpdateDiff::default()));
+    assert!(Arc::ptr_eq(&recovered, &binding().unwrap()));
+    dock.with_socket_factory(Arc::new(|_| Err(io::ErrorKind::AddrNotAvailable.into())));
+    dock.recycle(recovered.address(), io::ErrorKind::ConnectionReset.into());
+    network.apply(&HashMap::new(), None);
+    // Re-adding the same IP starts a fresh delay. The old retry must not act on it.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    network.apply(&loopback, None);
+    dock.with_socket_factory(Arc::new(move |addr| dquic::UdpSocket::bind(addr, index)));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(binding().is_none());
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(binding().is_some());
     network.apply(&HashMap::new(), None);
 }

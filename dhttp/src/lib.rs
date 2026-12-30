@@ -22,14 +22,21 @@ pub use netwatcher::set_android_context;
 
 pub use endpoint::{ArcH3Endpoint, H3EndpointRegistry, execute, get, load_from, normalize};
 pub use error::{Error, Result};
-pub use network::{refresh, shutdown};
 pub use shortcut::Shortcut;
 
 pub const DHTTP_ROOT_CA_DER: &[u8] = include_bytes!("../root.der");
 
 /// Initialize discovery and apply the first interface list before returning.
 pub async fn init() -> Result<()> {
-    network::Network::global().await.map(|_| ())
+    network::Network::global(true).await.map(|_| ())
+}
+
+/// Stop listening and release only the bindings owned by dhttp.
+pub async fn shutdown() -> Result<()> {
+    if let Some(network) = network::Network::global(false).await? {
+        network.shutdown().await;
+    }
+    Ok(())
 }
 
 /// Load credentials and accept incoming QUIC connections for this name.
