@@ -185,12 +185,12 @@ async fn authenticated_and_anonymous_requests_over_udp() {
     ArcH3Endpoint::from(server.clone()).dismiss();
     assert!(
         H3EndpointRegistry::global()
-            .get(Some(server.name()))
+            .try_get(Some(server.name()))
             .is_none()
     );
     assert!(
         H3EndpointRegistry::global()
-            .get(Some(alice.name()))
+            .try_get(Some(alice.name()))
             .is_some()
     );
 }
