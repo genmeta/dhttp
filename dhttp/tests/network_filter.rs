@@ -5,6 +5,7 @@ pub use implementation::*;
 
 use dquic::{Dock, RootCerts};
 use netwatcher::{Interface, InterfaceDiff, IpRecord, Update, UpdateDiff};
+use network::ipv6;
 use std::{collections::HashMap, io, net::IpAddr, sync::Arc, time::Duration};
 
 fn selected(name: &str, records: &[&str]) -> Vec<IpAddr> {
