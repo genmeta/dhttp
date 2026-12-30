@@ -31,6 +31,7 @@ struct H3Endpoint {
     endpoint: ArcQuicEndpoint,
     settings: Settings,
     router: Router,
+    dismissed: bool,
 }
 
 /// Shared HTTP/3 configuration and routes for one local identity.
@@ -68,6 +69,7 @@ impl H3EndpointRegistry {
                     endpoint: ArcQuicEndpoint::from(identity),
                     settings: Settings::default(),
                     router: Router::default(),
+                    dismissed: false,
                 })))
             })
             .clone()
@@ -113,7 +115,8 @@ impl ArcH3Endpoint {
             let mut endpoint = self.0.write().unwrap();
             endpoint.endpoint.clone().dismiss();
             Pools::global().remove(key.as_deref());
-            endpoint.router.clean()
+            endpoint.dismissed = true;
+            std::mem::take(&mut endpoint.router)
         };
         // Handler destructors may call back into the registry.
         drop(router);
@@ -121,7 +124,7 @@ impl ArcH3Endpoint {
 
     fn registered(&self) -> Result<RwLockReadGuard<'_, H3Endpoint>> {
         let endpoint = self.0.read().unwrap();
-        if endpoint.router.closed.try_get().is_some() {
+        if endpoint.dismissed {
             return Err(io::Error::new(io::ErrorKind::NotFound, "endpoint dismissed").into());
         }
         Ok(endpoint)
@@ -159,9 +162,8 @@ impl ArcH3Endpoint {
 
     fn serve(&self, h3: H3Conn, local: LocalAuthority, remote: Option<RemoteAuthority>) {
         let owner = Arc::downgrade(&self.0);
-        let closed = self.0.read().unwrap().router.closed.clone();
         tokio::spawn(async move {
-            let serving = h3.listen(|req, mut res| async {
+            h3.listen(|req, mut res| async {
                 let uri = req.uri()?;
                 if uri.scheme_str() != Some("https")
                     || !uri.host().is_some_and(|host| host.equal(local.name()))
@@ -186,16 +188,8 @@ impl ArcH3Endpoint {
                 }
                 res.insert_extension(local.clone())?;
                 handle(req, res).await
-            });
-            tokio::pin!(serving);
-            tokio::select! {
-                result = &mut serving => result,
-                _ = closed => {
-                    // Stop the peer opening new streams, but keep polling in-flight handlers.
-                    h3.goaway().await?;
-                    serving.await
-                }
-            }
+            })
+            .await
         });
     }
 }

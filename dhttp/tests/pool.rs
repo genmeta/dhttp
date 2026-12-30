@@ -99,7 +99,7 @@ async fn crossed_dials_keep_the_peer_with_its_connection() {
                 assert_eq!(other.name(), target);
             }
         }
-        // Bob must stop lending old connections even when Alice was an anonymous client's server.
+        // Dismissing Alice only removes her local pool.
         let anonymous = ArcH3Endpoint::anonymous();
         let (mut req, res) = anonymous.get("https://alice~/anon").await.unwrap();
         req.shutdown().await.unwrap();
@@ -108,15 +108,6 @@ async fn crossed_dials_keep_the_peer_with_its_connection() {
         assert!(pools.get_connection(None, alice_name).is_some());
         assert!(pools.get_connection(Some(bob_name), alice_name).is_some());
         ArcH3Endpoint::from(alice.clone()).dismiss();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while pools.get_connection(None, alice_name).is_some()
-                || pools.get_connection(Some(bob_name), alice_name).is_some()
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("GOAWAY must retire the old endpoint from both peer pools");
         assert!(pools.get_connection(Some(alice_name), bob_name).is_none());
         alice
             .route(Method::GET, "/", |_, mut res| async move {
@@ -126,6 +117,21 @@ async fn crossed_dials_keep_the_peer_with_its_connection() {
             })
             .unwrap();
         alice.listen(Scope::Loopback).await.unwrap();
+        // Old connections cannot dispatch to the new registration.
+        for (mut req, res) in [
+            anonymous.get("https://alice~/anon").await.unwrap(),
+            ClientAction::get(&bob, "https://alice~/new").await.unwrap(),
+        ] {
+            let _ = req.shutdown().await;
+            assert!(matches!(res.head_ready().await, Err(H3Error::Stream(_))));
+        }
+        assert!(pools.get_connection(None, alice_name).is_some());
+        assert!(pools.get_connection(Some(bob_name), alice_name).is_some());
+
+        // Both clients can dial the new registration after releasing their old pools.
+        anonymous.dismiss();
+        ArcH3Endpoint::from(bob.clone()).dismiss();
+        let anonymous = ArcH3Endpoint::anonymous();
         for (mut req, res) in [
             anonymous.get("https://alice~/anon").await.unwrap(),
             ClientAction::get(&bob, "https://alice~/new").await.unwrap(),
