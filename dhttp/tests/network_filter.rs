@@ -51,8 +51,8 @@ fn exclude_host_only_and_container_interfaces_before_binding_either_family() {
 
 #[test]
 fn keep_dual_stack_unicast_and_loopback_only() {
-    let expected =
-        ["192.168.1.2", "fd00::2", "127.0.0.1", "::1"].map(|ip| ip.parse::<IpAddr>().unwrap());
+    let expected = ["192.168.1.2", "fd00::2", "127.0.0.1", "::1", "fe80::1"]
+        .map(|ip| ip.parse::<IpAddr>().unwrap());
     let name = if cfg!(target_vendor = "apple") {
         "en0"
     } else {
@@ -80,28 +80,85 @@ fn keep_dual_stack_unicast_and_loopback_only() {
     );
 }
 
-#[cfg(target_os = "macos")]
 #[test]
-fn prefer_stable_ipv6_and_keep_one_temporary_address_per_uncovered_prefix() {
-    let records = [
-        "fd00::1", "fd00::2", "fd01::1", "fd01::2", "fd02::1", "fd02::2",
-    ]
-    .map(|ip| IpRecord {
-        ip: ip.parse().unwrap(),
-        prefix_len: 64,
-    });
-    let queries = std::cell::Cell::new(0);
-    let mut ips = network::prefer_stable_ipv6(records.iter(), |addr| {
-        queries.set(queries.get() + 1);
-        match addr.segments() {
-            [0xfd00, .., 2] => 0,    // A stable address following a temporary one.
-            [0xfd02, .., 2] => 0x10, // A deprecated address cannot displace a temporary one.
-            _ => 0x80,
+fn ipv6_binding_candidates_follow_dquic_public_routing() {
+    let expected = ["2606:4700::1", "64:ff9b::1"].map(|ip| ip.parse::<IpAddr>().unwrap());
+    assert_eq!(
+        selected(
+            "eth0",
+            &[
+                "2606:4700::1",
+                "64:ff9b::1",
+                "2001:db8::1",
+                "2002::1",
+                "3fff::1",
+                "2001:2::1",
+            ],
+        ),
+        expected
+    );
+}
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn read_ipv6_flags_from_the_os() {
+    let ip = std::net::Ipv6Addr::LOCALHOST;
+    let interfaces = netwatcher::list_interfaces().unwrap();
+    // Linux can have IPv6 disabled, including on loopback.
+    if let Some(nic) = interfaces
+        .values()
+        .find(|nic| nic.ipv6_ips().any(|a| *a == ip))
+    {
+        assert_eq!(
+            ipv6::lookup()(nic, ip),
+            ipv6::Status::Preferred { temporary: false }
+        );
+        if let Some(lla) = nic.ipv6_ips().find(|addr| addr.is_unicast_link_local()) {
+            assert_ne!(ipv6::lookup()(nic, *lla), ipv6::Status::Unknown);
         }
+    }
+}
+
+#[test]
+fn ipv6_prefers_lifetime_then_stability_within_each_scope() {
+    use ipv6::Status::*;
+
+    // Lowest IP and incumbent both lose to a better rank.
+    let groups = ["2606:4700", "fd00", "fe80"].map(|prefix| {
+        [
+            (4, Preferred { temporary: false }),
+            (3, Preferred { temporary: true }),
+            (2, Deprecated { temporary: false }),
+            (1, Deprecated { temporary: true }),
+        ]
+        .map(|(suffix, state)| {
+            (
+                format!("{prefix}::{suffix}").parse::<IpAddr>().unwrap(),
+                state,
+            )
+        })
     });
-    assert_eq!(ips.next(), Some(records[1].ip));
-    assert_eq!(queries.get(), 2);
-    assert_eq!(ips.collect::<Vec<_>>(), [records[2].ip, records[4].ip]);
+    for pair in groups.iter().flat_map(|scope| scope.windows(2)) {
+        let older = Some(pair[1].0);
+        assert_eq!(
+            network::best_address(pair.iter().copied().rev(), older),
+            Some(pair[0].0)
+        );
+    }
+    let (a, stable) = groups[0][0];
+    let b = groups[0][1].0;
+    assert_eq!(
+        network::best_address([(a, stable), (b, stable)].into_iter(), Some(a)),
+        Some(a)
+    );
+    assert_eq!(
+        network::best_address([(a, Unusable), (b, Unknown)].into_iter(), Some(a)),
+        Some(b)
+    );
+    assert_eq!(
+        network::best_address([(a, Unusable)].into_iter(), None),
+        None
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -111,6 +168,19 @@ async fn interface_changes_update_the_factory_and_only_rebind_affected_addresses
     let network = Arc::new(network::Network::default());
     let _watcher = network.launch_netio().await.unwrap();
     let dock = Dock::global();
+    // A real LLA must be bound on its own link, independently of ::1.
+    for nic in netwatcher::list_interfaces()
+        .unwrap()
+        .values()
+        .filter(|nic| nic.ipv6_ips().any(|ip| ip.is_loopback()))
+    {
+        if let Some(lla) = nic.ipv6_ips().find(|ip| ip.is_unicast_link_local()) {
+            let addr = ArcAddrBook::global()
+                .mdns_query((*lla).into(), nic.index)
+                .unwrap();
+            assert_eq!(dock.find_socket(addr).unwrap().ifindex(), nic.index);
+        }
+    }
     let ip = "127.0.0.1".parse::<IpAddr>().unwrap();
     let probe = || {
         dock.ephemeral_socket((ip, 0).into())
@@ -293,4 +363,100 @@ async fn interface_changes_update_the_factory_and_only_rebind_affected_addresses
     tokio::time::sleep(Duration::from_millis(3100)).await;
     assert_eq!(attempts.try_recv().unwrap(), extra_ip);
     assert!(attempts.try_recv().is_err());
+
+    // Adding a GUA must not interrupt recovery of the same interface's ULA.
+    let mut nic = update.interfaces[&index].clone();
+    nic.index += 100;
+    let ula = IpRecord {
+        ip: "fd00::1".parse().unwrap(),
+        prefix_len: 64,
+    };
+    let gua = IpRecord {
+        ip: "2606:4700::a".parse().unwrap(),
+        prefix_len: 64,
+    };
+    nic.ips = vec![ula.clone()];
+    update.diff = UpdateDiff::default();
+    update.diff.added.insert(nic.index, nic.clone());
+    update.interfaces.insert(nic.index, nic.clone());
+    network.apply(&update);
+    assert_eq!(attempts.try_recv().unwrap(), ula.ip);
+    update.diff = UpdateDiff::default();
+    update
+        .diff
+        .modified
+        .entry(nic.index)
+        .or_default()
+        .addrs_added
+        .push(gua.clone());
+    update
+        .interfaces
+        .get_mut(&nic.index)
+        .unwrap()
+        .ips
+        .push(gua.clone());
+    network.apply(&update);
+    assert_eq!(attempts.try_recv().unwrap(), gua.ip);
+    tokio::time::sleep(Duration::from_millis(3100)).await;
+    let retries: std::collections::HashSet<_> =
+        std::iter::from_fn(|| attempts.try_recv().ok()).collect();
+    assert_eq!(retries, [extra_ip, ula.ip, gua.ip].into());
+
+    // Removing the ULA stops only that retry. A second GUA shares the existing slot.
+    let second = IpRecord {
+        ip: "2606:4700::1".parse().unwrap(),
+        prefix_len: 64,
+    };
+    update.interfaces.get_mut(&nic.index).unwrap().ips = vec![gua.clone(), second.clone()];
+    let diff = update.diff.modified.get_mut(&nic.index).unwrap();
+    diff.addrs_removed = vec![ula.clone()];
+    diff.addrs_added = vec![second];
+    network.apply(&update);
+    assert!(attempts.try_recv().is_err());
+    tokio::time::sleep(Duration::from_millis(3100)).await;
+    let retries: std::collections::HashSet<_> =
+        std::iter::from_fn(|| attempts.try_recv().ok()).collect();
+    assert_eq!(retries, [extra_ip, gua.ip].into());
+
+    // Identical link-local IPs on different interfaces need separate scoped sockets.
+    let (tx, mut links) = tokio::sync::mpsc::unbounded_channel();
+    dock.with_socket_factory(Arc::new(move |addr| {
+        if let std::net::SocketAddr::V6(addr) = addr
+            && addr.ip().is_unicast_link_local()
+        {
+            tx.send(addr.scope_id()).unwrap();
+        }
+        Err(io::ErrorKind::AddrNotAvailable.into())
+    }));
+    let lla = IpRecord {
+        ip: "fe80::1234".parse().unwrap(),
+        prefix_len: 64,
+    };
+    let first = nic.index;
+    let second = first + 1;
+    update.diff = UpdateDiff::default();
+    update
+        .interfaces
+        .get_mut(&first)
+        .unwrap()
+        .ips
+        .extend([ula.clone(), lla.clone()]);
+    update.diff.modified.entry(first).or_default().addrs_added = vec![ula, lla.clone()];
+    nic.index = second;
+    nic.ips = vec![lla];
+    update.diff.added.insert(second, nic.clone());
+    update.interfaces.insert(second, nic);
+    network.apply(&update);
+    let mut zones = std::iter::from_fn(|| links.try_recv().ok()).collect::<Vec<_>>();
+    zones.sort_unstable();
+    assert_eq!(zones, [first, second]);
+    update.diff = UpdateDiff::default();
+    update
+        .diff
+        .removed
+        .insert(second, update.interfaces.remove(&second).unwrap());
+    network.apply(&update);
+    tokio::time::sleep(Duration::from_millis(3100)).await;
+    assert_eq!(links.try_recv().unwrap(), first);
+    assert!(links.try_recv().is_err());
 }

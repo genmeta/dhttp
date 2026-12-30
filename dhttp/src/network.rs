@@ -1,30 +1,63 @@
 use std::{
     collections::{HashMap, HashSet},
     io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, SocketAddr, SocketAddrV6},
     sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
 
 use dquic::{
     Dock, NameServices, RootCerts, UdpSocket,
-    dbasis::net::{AddrFamily, Family},
+    dbasis::{
+        EndpointAddr, Scope,
+        net::{Family, Ipv4AddrExt, addr::Routable},
+    },
     qtls::TlsConfigError,
 };
 use futures::StreamExt;
 use netwatcher::{AsyncWatch, Interface, Update, async_adapter::Tokio};
 use tokio::{sync::OnceCell, time::Instant};
 
-use crate::{CertificateDer, DHTTP_ROOT_CA_DER, Result};
+use crate::{
+    CertificateDer, DHTTP_ROOT_CA_DER, Result,
+    ipv6::{self, Status},
+};
 
 #[derive(Default)]
 pub(crate) struct Network {
     // Dock calls the factory synchronously while we hold the bindings lock.
-    ifindices: RwLock<HashMap<IpAddr, u32>>,
-    bindings: Mutex<HashMap<NicFamily, BindState>>,
+    // Port zero keeps the zone of an IPv6 link-local address in the lookup key.
+    ifindices: RwLock<HashMap<SocketAddr, u32>>,
+    bindings: Mutex<HashMap<NicAndIpClass, BindState>>,
 }
 
-type NicFamily = (u32, Family);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum NicAndIpClass {
+    V4(u32),
+    Gua(u32),
+    Ula(u32),
+    Lla(u32),
+    Nla(u32),
+}
+
+impl NicAndIpClass {
+    fn new(index: u32, ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(_) => Self::V4(index),
+            IpAddr::V6(addr) if addr.is_loopback() => Self::Nla(index),
+            IpAddr::V6(addr) if addr.is_unicast_link_local() => Self::Lla(index),
+            IpAddr::V6(addr) if addr.is_unique_local() => Self::Ula(index),
+            IpAddr::V6(_) => Self::Gua(index),
+        }
+    }
+}
+
+fn local_addr(index: u32, ip: IpAddr) -> SocketAddr {
+    match ip {
+        IpAddr::V6(a) if a.is_unicast_link_local() => SocketAddrV6::new(a, 0, 0, index).into(),
+        _ => SocketAddr::new(ip, 0),
+    }
+}
 
 enum BindState {
     // Dock keeps only a weak reference while waiting for packets.
@@ -111,13 +144,7 @@ impl Network {
         let dock = Dock::global();
         let network = self.clone();
         dock.with_socket_factory(Arc::new(move |addr| {
-            let index = network
-                .ifindices
-                .read()
-                .unwrap()
-                .get(&addr.ip())
-                .copied()
-                .unwrap_or(0);
+            let index = network.ifindex(addr).unwrap_or(0);
             UdpSocket::bind(addr, index)
         }));
         let network = self.clone();
@@ -134,11 +161,25 @@ impl Network {
         }
     }
 
-    fn indices(interfaces: &HashMap<u32, Interface>) -> HashMap<IpAddr, u32> {
+    fn ifindex(&self, addr: SocketAddr) -> Option<u32> {
+        let scope = match addr {
+            SocketAddr::V6(a) => a.scope_id(),
+            SocketAddr::V4(_) => 0,
+        };
+        self.ifindices
+            .read()
+            .unwrap()
+            .get(&local_addr(scope, addr.ip()))
+            .copied()
+    }
+
+    fn indices(interfaces: &HashMap<u32, Interface>) -> HashMap<SocketAddr, u32> {
         let mut indices = HashMap::new();
         for nic in interfaces.values() {
             for record in &nic.ips {
-                let index = indices.entry(record.ip).or_insert(nic.index);
+                let index = indices
+                    .entry(local_addr(nic.index, record.ip))
+                    .or_insert(nic.index);
                 *index = (*index).min(nic.index);
             }
         }
@@ -149,25 +190,41 @@ impl Network {
         let mut changed: HashSet<_> = update
             .addrs_added()
             .chain(update.addrs_removed())
-            .map(|(_, record)| record.ip)
+            .map(|(index, record)| local_addr(index, record.ip))
             .collect();
         // A rename or a change to another address can change the whole interface's filter.
         for index in update.diff.modified.keys() {
-            changed.extend(update.interfaces[index].ips.iter().map(|record| record.ip));
+            changed.extend(
+                update.interfaces[index]
+                    .ips
+                    .iter()
+                    .map(|record| local_addr(*index, record.ip)),
+            );
         }
 
         // The same IP may still be present on another interface. Prefer an eligible one.
         let mut choices = HashMap::new();
+        let mut status = ipv6::lookup();
         for nic in update.interfaces.values() {
-            if !nic.ips.iter().any(|record| changed.contains(&record.ip)) {
+            if !nic
+                .ips
+                .iter()
+                .any(|record| changed.contains(&local_addr(nic.index, record.ip)))
+            {
                 continue;
             }
             // Keep the factory's fallback index even for IPs we won't bind.
-            let all = nic.ips.iter().map(|record| (record.ip, true));
-            let eligible = filter_eligible(nic).map(|ip| (ip, false));
-            for (ip, excluded) in all.chain(eligible) {
-                let rank = (excluded, nic.index);
-                let best = choices.entry(ip).or_insert(rank);
+            let all = nic.ips.iter().map(|record| (record.ip, Status::Unusable));
+            let eligible = filter_eligible(nic).map(|ip| {
+                let state = match ip {
+                    IpAddr::V6(addr) if !addr.is_loopback() => status(nic, addr),
+                    _ => Status::Preferred { temporary: false },
+                };
+                (ip, state)
+            });
+            for (ip, state) in all.chain(eligible) {
+                let rank = (state == Status::Unusable, nic.index, state);
+                let best = choices.entry(local_addr(nic.index, ip)).or_insert(rank);
                 *best = (*best).min(rank);
             }
         }
@@ -175,52 +232,54 @@ impl Network {
         let mut bindings = self.bindings.lock().unwrap();
         let mut indices = self.ifindices.write().unwrap();
         let mut groups = HashSet::new();
-        for ip in changed {
-            if let Some(old) = indices.remove(&ip) {
-                groups.insert((old, ip.family()));
+        for addr in changed {
+            if let Some(old) = indices.remove(&addr) {
+                groups.insert(NicAndIpClass::new(old, addr.ip()));
             }
-            if let Some(&(_, index)) = choices.get(&ip) {
-                indices.insert(ip, index);
-                groups.insert((index, ip.family()));
+            if let Some(&(_, index, _)) = choices.get(&addr) {
+                indices.insert(addr, index);
+                groups.insert(NicAndIpClass::new(index, addr.ip()));
             }
         }
         // An unchanged IP may belong to an interface outside this update.
-        choices.retain(|ip, (_, index)| indices.get(ip) == Some(index));
+        choices.retain(|ip, (_, index, _)| indices.get(ip) == Some(index));
         drop(indices);
 
-        for key @ (index, family) in groups {
-            if let Some(state) = bindings.get(&key)
-                && choices.get(&state.ip()) == Some(&(false, index))
-            {
+        for key in groups {
+            let current = bindings.get(&key).map(BindState::ip);
+            let candidates = choices.iter().filter_map(|(addr, &(_, owner, state))| {
+                (NicAndIpClass::new(owner, addr.ip()) == key).then_some((addr.ip(), state))
+            });
+            let next = best_address(candidates, current);
+            if next == current {
                 continue;
             }
-            let next = choices
-                .iter()
-                .filter(|(ip, choice)| **choice == (false, index) && ip.family() == family)
-                .map(|(&ip, _)| ip)
-                .min_by_key(|&ip| {
-                    let private = match ip {
-                        IpAddr::V4(a) => a.is_private(),
-                        IpAddr::V6(a) => a.is_unique_local(),
-                    };
-                    (!private, ip)
-                });
+            let replacement = next.and_then(|ip| self.try_bind(key, ip));
+            if next.is_some()
+                && replacement.is_none()
+                && let Some(BindState::Living { socket, .. }) = bindings.get(&key)
+                && choices
+                    .get(&local_addr(socket.ifindex(), socket.address().ip()))
+                    .is_some_and(|&(excluded, owner, _)| !excluded && owner == socket.ifindex())
+            {
+                // Keep the working socket if upgrading to a better address failed.
+                continue;
+            }
             if let Some(BindState::Living { socket, .. }) = bindings.remove(&key) {
                 self.sync_mdns(&socket, false);
             }
             if let Some(ip) = next {
-                let state = self.try_bind(ip).unwrap_or_else(|| self.revive(key, ip));
-                bindings.insert(key, state);
+                bindings.insert(key, replacement.unwrap_or_else(|| self.revive(key, ip)));
             }
         }
     }
 
     fn on_closed(self: &Arc<Self>, addr: SocketAddr, cause: io::Error) {
         let mut bindings = self.bindings.lock().unwrap();
-        let Some(&index) = self.ifindices.read().unwrap().get(&addr.ip()) else {
+        let Some(index) = self.ifindex(addr) else {
             return;
         };
-        let key = (index, addr.family());
+        let key = NicAndIpClass::new(index, addr.ip());
         let Some(BindState::Living { socket, created_at }) = bindings.get(&key) else {
             return;
         };
@@ -232,9 +291,13 @@ impl Network {
         bindings.insert(key, self.revive(key, addr.ip()));
     }
 
-    fn try_bind(self: &Arc<Self>, ip: IpAddr) -> Option<BindState> {
+    fn try_bind(self: &Arc<Self>, key: NicAndIpClass, ip: IpAddr) -> Option<BindState> {
+        let addr = match key {
+            NicAndIpClass::Lla(index) => local_addr(index, ip),
+            _ => SocketAddr::new(ip, 0),
+        };
         let socket = Dock::global()
-            .use_socket(SocketAddr::new(ip, 0))
+            .use_socket(addr)
             .inspect_err(|e| tracing::warn!(%ip, "cannot bind UDP socket: {e}"))
             .ok()?;
         self.sync_mdns(&socket, true);
@@ -244,7 +307,7 @@ impl Network {
         })
     }
 
-    fn revive(self: &Arc<Self>, key: NicFamily, ip: IpAddr) -> BindState {
+    fn revive(self: &Arc<Self>, key: NicAndIpClass, ip: IpAddr) -> BindState {
         let died_at = Instant::now();
         let network = self.clone();
         tokio::spawn(async move {
@@ -259,7 +322,7 @@ impl Network {
                 ) {
                     return;
                 }
-                if let Some(live) = network.try_bind(ip) {
+                if let Some(live) = network.try_bind(key, ip) {
                     bindings.insert(key, live);
                     return;
                 }
@@ -270,13 +333,17 @@ impl Network {
 
     fn sync_mdns(self: &Arc<Self>, socket: &UdpSocket, join: bool) {
         let ip = socket.address().ip();
-        let key = (socket.ifindex(), ip.family());
+        let index = socket.ifindex();
+        let key = NicAndIpClass::new(index, ip);
+        if EndpointAddr::direct(socket.address()).scope() != Some(Scope::Internal) {
+            return;
+        }
         let update = move || {
             let mdns = NameServices::global()?.mdns();
             if join {
-                mdns.join(key.0, ip)
+                mdns.join(index, ip)
             } else {
-                mdns.leave(key.0, ip)
+                mdns.leave(index, ip)
             }
         };
         if let Err(e) = update() {
@@ -305,20 +372,18 @@ pub(crate) fn filter_eligible(nic: &Interface) -> impl Iterator<Item = IpAddr> {
     } else {
         nic.ips.as_slice()
     };
-    let eligible = records.iter().filter(|record| {
-        let ip = record.ip;
-        !ip.is_multicast()
-            && !ip.is_unspecified()
-            && match ip {
-                IpAddr::V4(a) => !a.is_broadcast() && !a.is_link_local(),
-                IpAddr::V6(a) => !a.is_unicast_link_local() && a.to_ipv4_mapped().is_none(),
+    records
+        .iter()
+        .map(|record| record.ip)
+        .filter(|ip| match ip {
+            IpAddr::V4(a) => a.is_unicast() && !a.is_link_local(),
+            IpAddr::V6(a) => {
+                a.is_loopback()
+                    || a.is_unicast_link_local()
+                    || a.is_unique_local()
+                    || a.is_globally_routable()
             }
-    });
-
-    #[cfg(not(target_os = "macos"))]
-    return eligible.map(|record| record.ip);
-    #[cfg(target_os = "macos")]
-    prefer_stable_ipv6(eligible, |ip| ipv6_flags(&nic.name, ip).unwrap_or_default())
+        })
 }
 
 fn skip_interface(nic: &Interface) -> bool {
@@ -364,73 +429,15 @@ fn skip_interface(nic: &Interface) -> bool {
             .is_ok_and(|list| !list.is_empty() && !list.split(',').any(|s| s.trim() == nic.name))
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn prefer_stable_ipv6<'a>(
-    mut records: impl Iterator<Item = &'a netwatcher::IpRecord>,
-    flags: impl Fn(std::net::Ipv6Addr) -> i32,
-) -> impl Iterator<Item = IpAddr> {
-    use std::collections::VecDeque;
-
-    // Tentative, duplicated, detached, deprecated or optimistic.
-    const UNUSABLE: i32 = 0x21e;
-    const TEMPORARY: i32 = 0x80;
-
-    let mut prefixes = Vec::new();
-    let mut temporary = VecDeque::new();
-    std::iter::from_fn(move || {
-        for record in records.by_ref() {
-            let IpAddr::V6(ip) = record.ip else {
-                return Some(record.ip);
-            };
-            let flags = if ip.is_loopback() { 0 } else { flags(ip) };
-            if flags & UNUSABLE != 0 {
-                continue;
-            }
-            if flags & TEMPORARY != 0 {
-                temporary.push_back((ip, record.prefix_len));
-                continue;
-            }
-            prefixes.push(ip.to_bits());
-            return Some(record.ip);
-        }
-
-        // A stable address may come later. Fall back to one temporary IP per prefix.
-        while let Some((ip, len)) = temporary.pop_front() {
-            let bits = ip.to_bits();
-            let len = u32::from(len.min(128));
-            if !prefixes
-                .iter()
-                .any(|other| (bits ^ other).leading_zeros() >= len)
-            {
-                prefixes.push(bits);
-                return Some(ip.into());
-            }
-        }
-        None
-    })
-}
-
-#[cfg(target_os = "macos")]
-fn ipv6_flags(name: &str, ip: std::net::Ipv6Addr) -> io::Result<i32> {
-    use socket2::{Domain, Socket, Type};
-    use std::os::fd::AsRawFd;
-    let socket = Socket::new(Domain::IPV6, Type::DGRAM, None)?;
-    // Darwin SIOCGIFAFLAG_IN6 = _IOWR('i', 73, struct in6_ifreq).
-    const FLAGS: libc::c_ulong = 0xc0006949 | (size_of::<libc::in6_ifreq>() as libc::c_ulong) << 16;
-    // SAFETY: zero initializes the name terminator, scope, port and union padding.
-    let mut req: libc::in6_ifreq = unsafe { std::mem::zeroed() };
-    for (dst, src) in req.ifr_name.iter_mut().zip(name.bytes()) {
-        *dst = src as libc::c_char;
-    }
-    // SAFETY: the request contains sockaddr_in6 on input and flags on success.
-    unsafe {
-        let addr = &mut req.ifr_ifru.ifru_addr;
-        addr.sin6_len = size_of::<libc::sockaddr_in6>() as u8;
-        addr.sin6_family = libc::AF_INET6 as u8;
-        addr.sin6_addr.s6_addr = ip.octets();
-        if libc::ioctl(socket.as_raw_fd(), FLAGS, &mut req) < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(req.ifr_ifru.ifru_flags6)
-    }
+pub(crate) fn best_address(
+    candidates: impl Iterator<Item = (IpAddr, Status)>,
+    current: Option<IpAddr>,
+) -> Option<IpAddr> {
+    candidates
+        .filter(|(_, state)| *state != Status::Unusable)
+        .min_by_key(|&(ip, state)| {
+            let public_v4 = matches!(ip, IpAddr::V4(a) if current != Some(ip) && !a.is_private());
+            (public_v4, state, current != Some(ip), ip)
+        })
+        .map(|(ip, _)| ip)
 }
