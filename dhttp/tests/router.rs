@@ -18,12 +18,15 @@ async fn routes_are_live_but_settings_are_per_connection() {
     ])
     .unwrap();
     let bob = Endpoint::load_from_path(&root.join("bob")).await.unwrap();
-    AsServer::get(&bob, "/item", |_, mut res| async move {
-        res.write_all(b"get").await?;
-        res.shutdown().await?;
-        Ok(())
-    })
-    .unwrap();
+    let mut initial = Router::default();
+    initial
+        .get("/item", |_, mut res| async move {
+            res.write_all(b"get").await?;
+            res.shutdown().await?;
+            Ok(())
+        })
+        .unwrap();
+    bob.serve(initial);
     AsServer::post(&bob, "/item", |_, mut res| async move {
         res.write_all(b"post").await?;
         res.shutdown().await?;
@@ -119,7 +122,8 @@ async fn routes_are_live_but_settings_are_per_connection() {
                 .insert(Method::GET, "/new?q=1", respond(StatusCode::OK))
                 .is_err()
         );
-        bob.serve(Scope::Internal, router).await.unwrap();
+        bob.listen(Scope::Internal).await.unwrap();
+        bob.serve(router);
         assert!(endpoint.scopes().unwrap().contains(Scope::Internal));
 
         // The existing connection sees the replacement, including removed routes.

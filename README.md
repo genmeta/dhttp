@@ -120,9 +120,9 @@ For each HTTP method, the longest matching path wins. A request for
 `/a/b?q=1` tries `/a/b`, `/a/`, `/a`, then `/`. If none match, the server
 returns 404. Register `/` separately for each method that needs a default handler.
 
-Calling `listen(scopes)` keeps the endpoint's routes. To replace all routes
-when starting or updating the listener, build a separate `Router` and pass it
-to `serve`. Existing connections use the new routes on their next request.
+Calling `serve(router)` replaces all routes immediately. Existing connections
+use the new routes on their next request. Call `listen(scopes).await` separately
+to start or update the QUIC listener.
 Use `router.insert(method, path, handler)?` to specify the HTTP method directly.
 
 ```rust
@@ -130,7 +130,8 @@ let mut router = dhttp::Router::default();
 router.get("/items", list_items)?;
 router.post("/items", create_item)?;
 router.put("/items", update_item)?;
-bob.serve(Scope::Internal, router).await?;
+bob.serve(router);
+bob.listen(Scope::Internal).await?;
 ```
 
 Call `dhttp::ArcH3Endpoint::from(bob.clone()).dismiss()` to
