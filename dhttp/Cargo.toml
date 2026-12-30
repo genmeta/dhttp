@@ -24,6 +24,7 @@ tracing.workspace = true
 webpki.workspace = true
 
 [build-dependencies]
+http.workspace = true
 rustls-pki-types = "1"
 webpki.workspace = true
 

@@ -9,6 +9,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  DHTTP_BOOTSTRAP_URL: ${{ vars.DHTTP_BOOTSTRAP_URL }}
 
 jobs:
   # The Rust workflow runs the full suite on Ubuntu, macOS and Windows.
