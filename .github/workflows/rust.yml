@@ -85,7 +85,7 @@ jobs:
       - name: Install msrv toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          toolchain: 1.89.0
+          toolchain: 1.100.0
       - name: Build with msrv
         env:
           DHTTP_ROOT_CA_PEM: ${{ secrets.DHTTP_ROOT_CA_PEM }}

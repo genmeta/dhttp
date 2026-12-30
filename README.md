@@ -9,7 +9,7 @@
   <a href="https://crates.io/crates/dhttp"><img src="https://img.shields.io/crates/v/dhttp?label=crates.io" alt="Crates.io"></a>
   <a href="https://www.apache.org/licenses/LICENSE-2.0"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License"></a>
   <a href="https://docs.dhttp.net/en/docs/protocol/dhttp"><img src="https://img.shields.io/badge/docs-dhttp.net-ff9900.svg" alt="Documentation"></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.89%2B-dea584.svg" alt="Rust"></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.100%2B-dea584.svg" alt="Rust"></a>
 </p>
 
 HTTP has been the Internet's most widely used protocol for decades, powering the Web and reaching into nearly every corner of the digital world. Yet beneath that prosperity lies a deep structural flaw: HTTP created a hierarchy between clients and servers. Servers became the aristocracy—named, served by DNS, discoverable, and globally callable. Clients remained nameless subjects, continuously sending their data upward for servers to analyze and monetize. This architectural inequality has become the machinery that entrenches **technological feudalism** and perpetuates **data colonialism**.
@@ -49,8 +49,7 @@ DHttp is **Decentralized HTTP on QUIC and HTTP/3**. It extends HTTP: each endpoi
 
 ### Build this checkout
 
-Keep `dhttp`, `dquic` and `h3x` in sibling directories. The workspace uses local
-dquic 0.13 with shared QUIC endpoints and h3x 0.11 with native message extensions.
+Cargo fetches `dquic`, `h3x` and their dependencies from crates.io.
 The integration tests use OpenSSL, temporary credentials and loopback UDP.
 
 Set `DHTTP_BOOTSTRAP_URL` before building, including when using dhttp as a dependency.

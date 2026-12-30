@@ -15,8 +15,16 @@ impl Network {
             .get_or_try_init(|| async {
                 Self::install_root_certs().await?;
                 let services = NameServices::global()?;
-                tokio::spawn(Self::bootstrap_from(DHTTP_BOOTSTRAP_AUTHORITY, Family::V4, services));
-                tokio::spawn(Self::bootstrap_from(DHTTP_BOOTSTRAP_AUTHORITY, Family::V6, services));
+                tokio::spawn(Self::bootstrap_from(
+                    DHTTP_BOOTSTRAP_AUTHORITY,
+                    Family::V4,
+                    services,
+                ));
+                tokio::spawn(Self::bootstrap_from(
+                    DHTTP_BOOTSTRAP_AUTHORITY,
+                    Family::V6,
+                    services,
+                ));
 
                 let network = Arc::new(Self::default());
                 let watcher = network.launch_netio().await?;

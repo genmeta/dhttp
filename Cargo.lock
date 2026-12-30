@@ -124,17 +124,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-trait"
-version = "0.1.92"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.8",
-]
-
-[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -686,7 +675,9 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "dbasis"
-version = "1.1.0"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ed801f81d92ebad1fa1d49977507136e7d200f15e787246ca54820c193c73c2"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
@@ -929,7 +920,9 @@ dependencies = [
 
 [[package]]
 name = "dmns"
-version = "0.2.0"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e615d78d6686c777449de432ccd36951c7ef3edccfabf78b22c7ae2a825ca6f"
 dependencies = [
  "dbasis",
  "dyns",
@@ -949,7 +942,9 @@ dependencies = [
 
 [[package]]
 name = "dquic"
-version = "0.13.0"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f27a1973b967976d4a6952f24d06013a0c51deca9ff0f43cf78f6894e230d211"
 dependencies = [
  "dbasis",
  "qbase",
@@ -967,7 +962,9 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "dyns"
-version = "0.11.0"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c177f67d096b3f90b1f6f11d9e0fcda58adedebd65fdd4d06dc3197f576178a9"
 dependencies = [
  "bitfield-struct",
  "bytes",
@@ -984,9 +981,9 @@ dependencies = [
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
  "digest",
@@ -1400,10 +1397,11 @@ dependencies = [
 
 [[package]]
 name = "h3x"
-version = "0.11.0"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "084fad94ea50bf56b443e5b99bd91a7ae6fa3ee11a6e91d21d7e01949c89be48"
 dependencies = [
  "async-stream",
- "async-trait",
  "bytes",
  "dbasis",
  "futures",
@@ -2141,9 +2139,9 @@ dependencies = [
 
 [[package]]
 name = "p521"
-version = "0.14.0"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ad64cc32c2dc466317c12ee5853e61f159f9eab1fe7efade0395dc2e7b43449"
+checksum = "8e6634cd83c1e13e476d1ffefb06c9c070ec60c3f556cd6f5191fe495759dc08"
 dependencies = [
  "base16ct",
  "ecdsa",
@@ -2177,9 +2175,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkcs1"
@@ -2383,7 +2381,9 @@ dependencies = [
 
 [[package]]
 name = "qbase"
-version = "0.12.0"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78f95cc1212aa0b72d1b7be5242d48ba0d0205830037cf17fc90781b61866311"
 dependencies = [
  "bytes",
  "dbasis",
@@ -2403,7 +2403,9 @@ dependencies = [
 
 [[package]]
 name = "qcongestion"
-version = "0.12.0"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "45b4bbe686aa3ffb3de3a00a085573f08c9900595715e400f7062c67982a7aae"
 dependencies = [
  "qbase",
  "qevent",
@@ -2414,7 +2416,9 @@ dependencies = [
 
 [[package]]
 name = "qconnection"
-version = "0.15.0"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e02c19ea5cfc792f708124e4c81638a0b298b063fe9ddb89989cdc6f471dd998"
 dependencies = [
  "bytes",
  "dmns",
@@ -2432,7 +2436,9 @@ dependencies = [
 
 [[package]]
 name = "qevent"
-version = "0.12.0"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca3acf43424f970e2483986505435af9048adc3a8ee23104b0a56b63ea8021a0"
 dependencies = [
  "bytes",
  "derive_builder",
@@ -2450,6 +2456,8 @@ dependencies = [
 [[package]]
 name = "qmacro"
 version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6cc6f5ecbe99e4c9359ad1911fd5dcbe9e377dd8c45163377cfb3e73aee768ce"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2458,7 +2466,9 @@ dependencies = [
 
 [[package]]
 name = "qprotocol"
-version = "0.12.0"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e5e11bc76bc2791a1a5afbc781563349bac06a5645c978c7da9fda6cdaf6328"
 dependencies = [
  "bytes",
  "dashmap",
@@ -2473,7 +2483,9 @@ dependencies = [
 
 [[package]]
 name = "qrecovery"
-version = "0.12.0"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a8c2ef6b708df26e4e138b09adac638451766d04ebc711405f2ac25aadfe8467"
 dependencies = [
  "bytes",
  "dbasis",
@@ -2502,7 +2514,9 @@ dependencies = [
 
 [[package]]
 name = "qtls"
-version = "0.5.0"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47de5e9c561f3ff4e1cc402783a7356328d9beca96a764f80784372b17a89442"
 dependencies = [
  "bytes",
  "der",
@@ -2520,7 +2534,9 @@ dependencies = [
 
 [[package]]
 name = "qtransport"
-version = "0.7.0"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89a87096ee6c41f9d84ca0315452a1bfba29cf5e8ea62a089b3f30c0a8506260"
 dependencies = [
  "bytes",
  "dashmap",
@@ -2541,7 +2557,9 @@ dependencies = [
 
 [[package]]
 name = "qtraversal"
-version = "0.13.0"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1052f634221270ac1398bc510e46e3834834126d0ba8c41e125364cc2f0bde41"
 dependencies = [
  "bytes",
  "dashmap",
@@ -2554,7 +2572,9 @@ dependencies = [
 
 [[package]]
 name = "qudp"
-version = "0.13.0"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef56ee307360066d4cef6e0f2acf40d105f6266f5be5ad12ce431892059f6723"
 dependencies = [
  "bytes",
  "cfg-if",
@@ -2772,7 +2792,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2912,9 +2932,9 @@ dependencies = [
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -2922,18 +2942,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",

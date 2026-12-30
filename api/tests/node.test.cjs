@@ -75,8 +75,10 @@ test('real Node HTTP3 streaming, identity, cancellation and close', {skip: !root
     const stalled = await alice.fetch('https://server~/pending');
     await alice.close();
     await assert.rejects(stalled.text(), error => error.code === 'ERR_CLOSED');
-    assert.equal(await (await bob.fetch('https://server~/ok')).text(), 'ok');
+    assert.equal(await (await sdk.Anonymous.fetch('https://server~/ok')).text(), 'ok');
     await rpc({action: 'relisten'});
+    // The pooled connection still targets the closed listener. Bob dials the new one.
+    await assert.rejects(sdk.Anonymous.fetch('https://server~/ok'), error => error.code === 'ERR_PROTOCOL');
     assert.equal(await (await bob.fetch('https://server~/ok')).text(), 'ok');
   } finally {
     await rpc({action: 'close'}); await exited; await Promise.all([server.close(), alice.close(), bob.close(), sdk.Anonymous.close()]);
