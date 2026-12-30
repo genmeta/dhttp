@@ -17,9 +17,15 @@ futures.workspace = true
 h3x.workspace = true
 http.workspace = true
 netwatcher.workspace = true
+rustls-native-certs = "0.8"
 thiserror = "2"
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tracing.workspace = true
+webpki.workspace = true
+
+[build-dependencies]
+rustls-pki-types = "1"
+webpki.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -22,7 +22,8 @@ pub use endpoint::{ArcH3Endpoint, ClientAction, H3EndpointRegistry, Load, Server
 pub use error::{Error, Result};
 pub use shortcut::Shortcut;
 
-pub const DHTTP_ROOT_CA_DER: &[u8] = include_bytes!("../root.der");
+/// DHTTP root certificate selected at build time by `DHTTP_ROOT_CA_PEM`.
+pub const DHTTP_ROOT_CA_DER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/root.der"));
 
 /// Initialize discovery and apply the first interface list before returning.
 pub async fn init() -> Result<()> {

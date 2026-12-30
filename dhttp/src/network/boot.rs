@@ -13,7 +13,7 @@ impl Network {
         static NETWORK: OnceCell<Arc<Network>> = OnceCell::const_new();
         NETWORK
             .get_or_try_init(|| async {
-                Self::install_root_certs()?;
+                Self::install_root_certs().await?;
                 let services = NameServices::global()?;
                 tokio::spawn(Self::join_internet(services, Family::V4));
                 tokio::spawn(Self::join_internet(services, Family::V6));
@@ -26,14 +26,32 @@ impl Network {
             .await
     }
 
-    fn install_root_certs() -> Result<()> {
+    async fn install_root_certs() -> Result<()> {
         match RootCerts::certificates() {
-            Ok(_) => Ok(()),
-            Err(TlsConfigError::RootCertsNotSet) => {
-                Ok(RootCerts::set([CertificateDer::from(DHTTP_ROOT_CA_DER)])?)
-            }
-            Err(e) => Err(e.into()),
+            Ok(_) => return Ok(()),
+            Err(TlsConfigError::RootCertsNotSet) => {}
+            Err(e) => return Err(e.into()),
         }
+
+        let native = tokio::task::spawn_blocking(rustls_native_certs::load_native_certs)
+            .await
+            .map_err(io::Error::other)?;
+        for error in native.errors {
+            tracing::warn!(%error, "failed to load a system root certificate");
+        }
+
+        // RootCerts::set rejects the entire set if any trust anchor fails to parse.
+        let mut roots = vec![CertificateDer::from(DHTTP_ROOT_CA_DER)];
+        for cert in native.certs {
+            if cert.as_ref() == DHTTP_ROOT_CA_DER {
+                continue;
+            }
+            match webpki::anchor_from_trusted_cert(&cert) {
+                Ok(_) => roots.push(cert),
+                Err(error) => tracing::warn!(%error, "skipping invalid system root certificate"),
+            }
+        }
+        Ok(RootCerts::set(roots)?)
     }
 
     async fn join_internet(services: &NameServices, family: Family) {

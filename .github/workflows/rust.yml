@@ -22,8 +22,12 @@ jobs:
       - name: Install latest rust stable toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
       - name: Build
+        env:
+          DHTTP_ROOT_CA_PEM: ${{ secrets.DHTTP_ROOT_CA_PEM }}
         run: cargo build --verbose
       - name: Run tests
+        env:
+          DHTTP_ROOT_CA_PEM: ${{ secrets.DHTTP_ROOT_CA_PEM }}
         # Limit test parallelism to 1 thread to avoid resource contention
         # GitHub runners have limited cores (ubuntu/windows=2, macos=3)
         run: cargo test --workspace --verbose -- --test-threads=1
@@ -51,6 +55,8 @@ jobs:
           toolchain: nightly
           components: clippy
       - name: Run clippy
+        env:
+          DHTTP_ROOT_CA_PEM: ${{ secrets.DHTTP_ROOT_CA_PEM }}
         run: cargo +nightly clippy --all-targets --all-features -- -Dwarnings
   doc:
     if: ${{ !endsWith(github.head_ref, '-dhttp-identity') && !endsWith(github.ref_name, '-dhttp-identity') }}
@@ -62,6 +68,8 @@ jobs:
         with:
           toolchain: nightly
       - name: Run doc
+        env:
+          DHTTP_ROOT_CA_PEM: ${{ secrets.DHTTP_ROOT_CA_PEM }}
         run: RUSTDOCFLAGS="-D warnings" cargo +nightly doc --no-deps
 
   msrv:
@@ -78,4 +86,6 @@ jobs:
         with:
           toolchain: 1.89.0
       - name: Build with msrv
+        env:
+          DHTTP_ROOT_CA_PEM: ${{ secrets.DHTTP_ROOT_CA_PEM }}
         run: cargo build --workspace --release
