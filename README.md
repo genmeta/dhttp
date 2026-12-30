@@ -116,8 +116,12 @@ async fn main() -> dhttp::Result<()> {
 }
 ```
 
-Register handlers by method and path. Calling `listen` starts or updates the
-QUIC listener. Call `dhttp::ArcH3Endpoint::from(bob.clone()).dismiss()` to
+For each HTTP method, the longest matching path wins. A request for
+`/a/b?q=1` tries `/a/b`, `/a/`, `/a`, then `/`. If none match, the server
+returns 404. Register `/` separately for each method that needs a default handler.
+
+Calling `listen` starts or updates the QUIC listener.
+Call `dhttp::ArcH3Endpoint::from(bob.clone()).dismiss()` to
 remove its registration, routes and pool. Existing receive loops send GOAWAY
 to retire the connection from the peer’s pool. When both traits are in scope, use
 `ClientAction::get(&bob, url).await` and `ServerAction::get(&bob, path, handler)`.

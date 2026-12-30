@@ -158,6 +158,23 @@ async fn acceptance() {
     assert_eq!(read_body(&response).await.unwrap(), "anonymous");
     assert!(response.body().trailers().await.unwrap().is_empty());
 
+    for (method, status) in [
+        ("PUT", 200),
+        ("PATCH", 200),
+        ("DELETE", 200),
+        ("PROPFIND", 404),
+    ] {
+        let mut message = get("nested/path");
+        *message.method_mut() = method.parse().unwrap();
+        let response = anonymous
+            .request(message, RequestOptions::default())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{method}");
+    }
+
     // The server has no mapping for Alice and must reuse the accepted connection.
     let reverse_listener = alice
         .listen(

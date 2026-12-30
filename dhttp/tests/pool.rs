@@ -32,7 +32,7 @@ async fn crossed_dials_keep_the_peer_with_its_connection() {
             [EndpointAddr::direct(socket.socket().address())].into_iter(),
         );
         endpoint
-            .fallback(|req, mut res| async move {
+            .route(Method::GET, "/", |req, mut res| async move {
                 assert_eq!(
                     req.extension::<RemoteAuthority>()?.is_none(),
                     req.uri()?.path() == "/anon"
@@ -119,7 +119,7 @@ async fn crossed_dials_keep_the_peer_with_its_connection() {
         .expect("GOAWAY must retire the old endpoint from both peer pools");
         assert!(pools.get_connection(Some(alice_name), bob_name).is_none());
         alice
-            .fallback(|_, mut res| async move {
+            .route(Method::GET, "/", |_, mut res| async move {
                 res.set_status(StatusCode::NO_CONTENT);
                 res.shutdown().await?;
                 Ok(())

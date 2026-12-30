@@ -2,7 +2,9 @@ use crate::{
     BodyReader, Client, Error, ErrorCode, Result,
     lifecycle::{Operation, Scope},
 };
-use dhttp::{ArcH3Endpoint, ReadRequest, ServerAction, WriteResponse};
+use dhttp::{
+    ArcH3Endpoint, Method, Read, ReadRequest, Request, Response, ServerAction, Write, WriteResponse,
+};
 use futures::{FutureExt, future::BoxFuture};
 use http_body_util::{BodyExt, StreamBody};
 use std::{future::Future, sync::Arc};
@@ -111,6 +113,7 @@ impl Drop for ListenerInner {
 
 impl Client {
     /// Register a named endpoint's service. Anonymous handles cannot listen.
+    /// Each built-in HTTP method gets its own `/` route. Unregistered methods return 404.
     pub async fn listen<F, Fut>(&self, scopes: dhttp::Scopes, handler: F) -> Result<Listener>
     where
         F: Fn(ServerRequest) -> Fut + Send + Sync + 'static,
@@ -143,7 +146,7 @@ impl Client {
                     handler: Arc::new(move |request| Box::pin(handler(request))),
                     scope: scope.clone(),
                 };
-                endpoint.fallback(move |req, res| {
+                let handle = move |req: Request<Read>, res: Response<Write>| {
                     let service = service.clone();
                     async move {
                         let method = req.method()?;
@@ -153,7 +156,21 @@ impl Client {
                         })?;
                         res.write_response(response, method).await
                     }
-                })?;
+                };
+                for method in [
+                    Method::GET,
+                    Method::HEAD,
+                    Method::PUT,
+                    Method::POST,
+                    Method::DELETE,
+                    Method::PATCH,
+                    Method::OPTIONS,
+                    Method::TRACE,
+                    Method::QUERY,
+                    Method::CONNECT,
+                ] {
+                    endpoint.route(method, "/", handle.clone())?;
+                }
                 if let Err(error) = registered.listen(scopes) {
                     registered.dismiss();
                     return Err(error.into());
