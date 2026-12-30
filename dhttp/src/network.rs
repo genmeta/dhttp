@@ -31,20 +31,6 @@ struct Bindings {
     joined: HashMap<(u32, Family), IpAddr>,
 }
 
-pub(crate) fn running() -> Result<()> {
-    if WATCHER
-        .get()
-        .ok_or(Error::NetworkNotInitialized)?
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_none_or(JoinHandle::is_finished)
-    {
-        return Err(Error::Stopped);
-    }
-    Ok(())
-}
-
 pub async fn refresh() -> Result<()> {
     let watcher = WATCHER.get().ok_or(Error::NetworkNotInitialized)?;
     let network = Network::global().await?;
@@ -77,12 +63,7 @@ pub async fn shutdown() -> Result<()> {
 }
 
 impl Network {
-    pub(crate) async fn init() -> Result<()> {
-        Self::global().await?;
-        running()
-    }
-
-    async fn global() -> Result<&'static Arc<Self>> {
+    pub(crate) async fn global() -> Result<&'static Arc<Self>> {
         static NETWORK: OnceCell<Arc<Network>> = OnceCell::const_new();
         NETWORK
             .get_or_try_init(|| async {
@@ -289,9 +270,13 @@ impl Bindings {
         if old == next {
             return;
         }
-        let mdns = NameServices::global()
-            .expect("initialized before binding")
-            .mdns();
+        let mdns = match NameServices::global() {
+            Ok(services) => services.mdns(),
+            Err(e) => {
+                tracing::warn!(%index, "cannot access mDNS: {e}");
+                return;
+            }
+        };
         if let Some(ip) = old {
             if let Err(e) = mdns.leave(index, ip) {
                 tracing::warn!(%index, %ip, "cannot leave mDNS: {e}");

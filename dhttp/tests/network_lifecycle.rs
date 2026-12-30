@@ -54,5 +54,6 @@ async fn recycling_rebinds_synchronously_and_shutdown_preserves_unowned_sockets(
     assert!(sockets().is_empty());
     assert!(dock.find_socket(temporary.socket().address()).is_some());
     assert!(matches!(dhttp::refresh().await, Err(Error::Stopped)));
-    assert!(matches!(dhttp::init().await, Err(Error::Stopped)));
+    dhttp::init().await.unwrap();
+    assert!(sockets().is_empty());
 }

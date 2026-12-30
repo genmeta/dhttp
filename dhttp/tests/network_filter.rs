@@ -110,6 +110,7 @@ async fn interface_changes_update_the_factory_and_only_rebind_affected_addresses
         .remove(&index)
         .unwrap();
     nic.ips.retain(|record| record.ip == ip);
+    let loopback = HashMap::from([(index, nic.clone())]);
     let mut other = nic.clone();
     other.index += 1;
     let mut interfaces = HashMap::from([(index, nic), (other.index, other.clone())]);
@@ -142,4 +143,14 @@ async fn interface_changes_update_the_factory_and_only_rebind_affected_addresses
     assert_eq!(probe(), index);
     network.apply(&HashMap::new(), None);
     assert_eq!(probe(), 0);
+
+    dock.with_socket_factory(Arc::new(|_| {
+        Err(std::io::ErrorKind::AddrNotAvailable.into())
+    }));
+    network.apply(&loopback, None);
+    assert!(binding().is_none());
+    dock.with_socket_factory(Arc::new(move |addr| dquic::UdpSocket::bind(addr, index)));
+    network.apply(&loopback, Some(&UpdateDiff::default()));
+    assert!(binding().is_some());
+    network.apply(&HashMap::new(), None);
 }
