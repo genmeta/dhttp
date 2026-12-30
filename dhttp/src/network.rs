@@ -162,10 +162,12 @@ impl Network {
             if !nic.ips.iter().any(|record| changed.contains(&record.ip)) {
                 continue;
             }
-            let eligible = filter_eligible(nic);
-            for record in &nic.ips {
-                let rank = (!eligible.contains(&record.ip), nic.index);
-                let best = choices.entry(record.ip).or_insert(rank);
+            // Keep the factory's fallback index even for IPs we won't bind.
+            let all = nic.ips.iter().map(|record| (record.ip, true));
+            let eligible = filter_eligible(nic).map(|ip| (ip, false));
+            for (ip, excluded) in all.chain(eligible) {
+                let rank = (excluded, nic.index);
+                let best = choices.entry(ip).or_insert(rank);
                 *best = (*best).min(rank);
             }
         }
@@ -297,7 +299,29 @@ impl Network {
     }
 }
 
-pub(crate) fn filter_eligible(nic: &Interface) -> Vec<IpAddr> {
+pub(crate) fn filter_eligible(nic: &Interface) -> impl Iterator<Item = IpAddr> {
+    let records = if skip_interface(nic) {
+        &[]
+    } else {
+        nic.ips.as_slice()
+    };
+    let eligible = records.iter().filter(|record| {
+        let ip = record.ip;
+        !ip.is_multicast()
+            && !ip.is_unspecified()
+            && match ip {
+                IpAddr::V4(a) => !a.is_broadcast() && !a.is_link_local(),
+                IpAddr::V6(a) => !a.is_unicast_link_local() && a.to_ipv4_mapped().is_none(),
+            }
+    });
+
+    #[cfg(not(target_os = "macos"))]
+    return eligible.map(|record| record.ip);
+    #[cfg(target_os = "macos")]
+    prefer_stable_ipv6(eligible, |ip| ipv6_flags(&nic.name, ip).unwrap_or_default())
+}
+
+fn skip_interface(nic: &Interface) -> bool {
     let name = nic.name.to_ascii_lowercase();
     let virtual_device = [
         "docker",
@@ -331,55 +355,59 @@ pub(crate) fn filter_eligible(nic: &Interface) -> Vec<IpAddr> {
             ]
             .iter()
             .any(|p| name.contains(p));
-    if nic.index == 0
+    nic.index == 0
         || virtual_device
         || nic
             .ipv4_ips()
             .any(|a| matches!(a.octets(), [198, 18 | 19, _, _]))
         || std::env::var("DHTTP_NIC_NAMES")
             .is_ok_and(|list| !list.is_empty() && !list.split(',').any(|s| s.trim() == nic.name))
-    {
-        return Vec::new();
-    }
-    let mut ips = Vec::new();
-    #[cfg(target_os = "macos")]
-    let mut temporary = Vec::new();
-    for record in &nic.ips {
-        let ip = record.ip;
-        if ip.is_multicast() || ip.is_unspecified() {
-            continue;
-        }
-        match ip {
-            IpAddr::V4(a) if a.is_broadcast() || a.is_link_local() => continue,
-            IpAddr::V6(a) if a.is_unicast_link_local() || a.to_ipv4_mapped().is_some() => continue,
-            #[cfg(target_os = "macos")]
-            IpAddr::V6(a) if !a.is_loopback() => {
-                let flags = ipv6_flags(&nic.name, a).unwrap_or_default();
-                // Tentative, duplicated, detached, deprecated or optimistic.
-                if flags & 0x21e != 0 {
-                    continue;
-                }
-                if flags & 0x80 != 0 {
-                    temporary.push((a, record.prefix_len));
-                    continue;
-                }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn prefer_stable_ipv6<'a>(
+    mut records: impl Iterator<Item = &'a netwatcher::IpRecord>,
+    flags: impl Fn(std::net::Ipv6Addr) -> i32,
+) -> impl Iterator<Item = IpAddr> {
+    use std::collections::VecDeque;
+
+    // Tentative, duplicated, detached, deprecated or optimistic.
+    const UNUSABLE: i32 = 0x21e;
+    const TEMPORARY: i32 = 0x80;
+
+    let mut prefixes = Vec::new();
+    let mut temporary = VecDeque::new();
+    std::iter::from_fn(move || {
+        for record in records.by_ref() {
+            let IpAddr::V6(ip) = record.ip else {
+                return Some(record.ip);
+            };
+            let flags = if ip.is_loopback() { 0 } else { flags(ip) };
+            if flags & UNUSABLE != 0 {
+                continue;
             }
-            _ => {}
+            if flags & TEMPORARY != 0 {
+                temporary.push_back((ip, record.prefix_len));
+                continue;
+            }
+            prefixes.push(ip.to_bits());
+            return Some(record.ip);
         }
-        ips.push(ip);
-    }
-    #[cfg(target_os = "macos")]
-    for (ip, len) in temporary {
-        let mask = u128::MAX
-            .checked_shl(128 - u32::from(len.min(128)))
-            .unwrap_or_default();
-        if !ips.iter().any(
-            |other| matches!(other, IpAddr::V6(a) if a.to_bits() & mask == ip.to_bits() & mask),
-        ) {
-            ips.push(ip.into());
+
+        // A stable address may come later. Fall back to one temporary IP per prefix.
+        while let Some((ip, len)) = temporary.pop_front() {
+            let bits = ip.to_bits();
+            let len = u32::from(len.min(128));
+            if !prefixes
+                .iter()
+                .any(|other| (bits ^ other).leading_zeros() >= len)
+            {
+                prefixes.push(bits);
+                return Some(ip.into());
+            }
         }
-    }
-    ips
+        None
+    })
 }
 
 #[cfg(target_os = "macos")]
