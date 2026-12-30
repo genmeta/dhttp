@@ -21,7 +21,7 @@ use tokio::{
 use crate::{
     ClientAction, Endpoint, EndpointExt, Error, H3ErrorCode, LocalAuthority, Method, Read,
     RemoteAuthority, Request, Response, Result, Scopes, ServerAction, Settings, StatusCode, Uri,
-    Write, network,
+    Write,
     pool::{H3Conn, POOLS, Pool},
     router::Router,
     shortcut,
@@ -204,7 +204,6 @@ impl ArcH3Endpoint {
     }
 
     pub fn listen(&self, scopes: impl Into<Scopes>) -> Result<()> {
-        network::running()?;
         let owner = Arc::downgrade(&self.0);
         let quic_endpoint = self.registered()?.endpoint.clone();
         quic_endpoint.listen(scopes, move |(remote, local, quic)| {
@@ -217,17 +216,12 @@ impl ArcH3Endpoint {
             };
             let settings = registered.settings.clone();
             let h3 = match &remote {
-                Some(peer) => {
-                    let Ok(pool) = Pool::for_local(Some(local.clone())) else {
-                        return drop(quic.close(H3ErrorCode::NoError.into(), "dhttp shutdown"));
-                    };
-                    pool.add(
-                        &peer.name().to_ascii_lowercase(),
-                        quic.clone(),
-                        peer.clone(),
-                        settings,
-                    )
-                }
+                Some(peer) => Pool::for_local(Some(local.clone())).add(
+                    &peer.name().to_ascii_lowercase(),
+                    quic.clone(),
+                    peer.clone(),
+                    settings,
+                ),
                 None => H3Connection::new(quic.clone(), local.name(), settings),
             };
             drop(registered);
@@ -383,7 +377,6 @@ impl ClientAction for ArcH3Endpoint {
             _ => host,
         };
 
-        network::running()?;
         let cached = {
             let _registered = self.registered()?;
             Pool::lookup(name.as_deref(), &target)
@@ -398,13 +391,7 @@ impl ClientAction for ArcH3Endpoint {
                         .close(H3ErrorCode::NoError.into(), "endpoint dismissed"),
                 );
             })?;
-            let pool = Pool::for_local(local.clone()).inspect_err(|_| {
-                drop(
-                    quic.clone()
-                        .close(H3ErrorCode::NoError.into(), "dhttp shutdown"),
-                );
-            })?;
-            let h3 = pool
+            let h3 = Pool::for_local(local.clone())
                 .add(
                     &target,
                     quic.clone(),

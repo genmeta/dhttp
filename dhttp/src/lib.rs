@@ -29,7 +29,7 @@ pub const DHTTP_ROOT_CA_DER: &[u8] = include_bytes!("../root.der");
 
 /// Initialize discovery and apply the first interface list before returning.
 pub async fn init() -> Result<()> {
-    network::Network::init().await
+    network::Network::global().await.map(|_| ())
 }
 
 /// Load credentials and accept incoming QUIC connections for this name.

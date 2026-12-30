@@ -7,7 +7,7 @@ use std::{
 use dquic::{ArcConnection, Role, Transport, ddns::DhttpNameExt};
 use h3x::{H3Connection, H3ErrorCode, Settings};
 
-use crate::{LocalAuthority, RemoteAuthority, Result, network};
+use crate::{LocalAuthority, RemoteAuthority};
 
 pub(crate) type H3Conn = H3Connection<ArcConnection>;
 
@@ -50,10 +50,8 @@ impl Pool {
         Some((local.clone(), remote, h3))
     }
 
-    pub(crate) fn for_local(local: Option<LocalAuthority>) -> Result<Self> {
-        let mut pools = POOLS.lock().unwrap();
-        network::running()?;
-        Ok(pools.entry(local).or_default().clone())
+    pub(crate) fn for_local(local: Option<LocalAuthority>) -> Self {
+        POOLS.lock().unwrap().entry(local).or_default().clone()
     }
 
     pub(crate) fn add(
