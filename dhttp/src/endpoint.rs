@@ -1,3 +1,6 @@
+mod client;
+mod server;
+
 use std::{
     collections::HashMap,
     io,
@@ -12,16 +15,17 @@ use dquic::{
     qtls::{self, PemObject, UnixTime},
 };
 use h3x::H3Connection;
-use http::uri::Scheme;
 use tokio::{
     fs,
     io::{AsyncReadExt, AsyncWriteExt},
 };
 
+pub use client::{ClientAction, execute, get};
+pub use server::ServerAction;
+
 use crate::{
-    ClientAction, Endpoint, EndpointExt, Error, H3ErrorCode, LocalAuthority, Method, Read,
-    RemoteAuthority, Request, Response, Result, Scopes, ServerAction, Settings, StatusCode, Uri,
-    Write,
+    Endpoint, EndpointExt, Error, H3ErrorCode, LocalAuthority, RemoteAuthority, Result, Scopes,
+    Settings, StatusCode,
     pool::{H3Conn, POOLS, Pool},
     router::Router,
     shortcut,
@@ -97,7 +101,7 @@ impl H3EndpointRegistry {
         GLOBAL.get_or_init(|| Self(RwLock::new(HashMap::new())))
     }
 
-    pub fn get(&self, name: Option<&str>) -> Option<ArcH3Endpoint> {
+    pub fn try_get(&self, name: Option<&str>) -> Option<ArcH3Endpoint> {
         self.0
             .read()
             .unwrap()
@@ -105,7 +109,7 @@ impl H3EndpointRegistry {
             .cloned()
     }
 
-    fn get_or_insert(&self, identity: Option<Arc<Endpoint>>) -> ArcH3Endpoint {
+    fn get(&self, identity: Option<Arc<Endpoint>>) -> ArcH3Endpoint {
         let key = identity.as_ref().map(|ep| ep.name().to_ascii_lowercase());
         if let Some(endpoint) = self.0.read().unwrap().get(&key) {
             return endpoint.clone();
@@ -127,13 +131,13 @@ impl H3EndpointRegistry {
 
 impl From<Arc<Endpoint>> for ArcH3Endpoint {
     fn from(identity: Arc<Endpoint>) -> Self {
-        H3EndpointRegistry::global().get_or_insert(Some(identity))
+        H3EndpointRegistry::global().get(Some(identity))
     }
 }
 
 impl ArcH3Endpoint {
     pub fn anonymous() -> Self {
-        H3EndpointRegistry::global().get_or_insert(None)
+        H3EndpointRegistry::global().get(None)
     }
 
     pub fn scopes(&self) -> Option<Scopes> {
@@ -269,148 +273,4 @@ impl EndpointExt for Endpoint {
     async fn listen(self: &Arc<Self>, scopes: impl Into<Scopes> + Send) -> Result<()> {
         ArcH3Endpoint::from(self.clone()).listen(scopes)
     }
-}
-
-impl ServerAction for Arc<Endpoint> {
-    fn route<F, Fut>(&self, method: Method, api: &str, handle: F) -> Result<()>
-    where
-        F: Fn(Request<Read>, Response<Write>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = h3x::Result<()>> + Send + 'static,
-    {
-        if !api
-            .parse::<http::uri::PathAndQuery>()
-            .is_ok_and(|path| path.path() == api)
-        {
-            return Err(Error::InvalidRequest(
-                "expected a route path without a query".into(),
-            ));
-        }
-        let endpoint = ArcH3Endpoint::from(self.clone());
-        let previous = endpoint.0.write().unwrap().router.insert(
-            method,
-            api,
-            Arc::new(move |req, res| Box::pin(handle(req, res))),
-        );
-        drop(previous);
-        Ok(())
-    }
-
-    fn fallback<F, Fut>(&self, handle: F) -> Result<()>
-    where
-        F: Fn(Request<Read>, Response<Write>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = h3x::Result<()>> + Send + 'static,
-    {
-        let endpoint = ArcH3Endpoint::from(self.clone());
-        let previous = endpoint
-            .0
-            .write()
-            .unwrap()
-            .router
-            .fallback
-            .replace(Arc::new(move |req, res| Box::pin(handle(req, res))));
-        drop(previous);
-        Ok(())
-    }
-}
-
-impl ClientAction for Arc<Endpoint> {
-    async fn execute(
-        &self,
-        method: Method,
-        url: impl TryInto<Uri> + Send,
-    ) -> Result<(Request<Write>, Response<Read>)> {
-        ArcH3Endpoint::from(self.clone()).execute(method, url).await
-    }
-}
-
-impl ClientAction for ArcH3Endpoint {
-    async fn execute(
-        &self,
-        method: Method,
-        uri: impl TryInto<Uri> + Send,
-    ) -> Result<(Request<Write>, Response<Read>)> {
-        let endpoint = self.0.read().unwrap().endpoint.clone();
-        let name = endpoint.name();
-        let invalid =
-            || Error::InvalidRequest("expected an HTTPS URI with a valid authority".into());
-        let uri = uri.try_into().map_err(|_| invalid())?;
-        let authority = uri.authority().ok_or_else(invalid)?;
-        if authority.as_str().contains('@') || authority.host().is_empty() {
-            return Err(invalid());
-        }
-        let (host, suffix) = authority.as_str().split_by_colon();
-        let host = match host {
-            "~" => name.as_deref().ok_or_else(invalid)?.to_ascii_lowercase(),
-            h if h.ends_with('~') => h.full_name().ok_or_else(invalid)?,
-            _ if authority.host().starts_with('[') => authority.host().to_ascii_lowercase(),
-            h => h.to_ascii_lowercase(),
-        };
-        let is_dhttp = host.as_str().is_dhttp_name();
-        if !matches!(uri.scheme_str(), Some("https"))
-            && !(is_dhttp && uri.scheme_str() == Some("dhttp"))
-        {
-            return Err(invalid());
-        }
-        if suffix.is_none() && authority.as_str().len() != authority.host().len() {
-            return Err(invalid());
-        }
-        let target = match suffix.map(|s| s.inner()) {
-            Some(n) if !is_dhttp && !(1..=65535).contains(&n) => return Err(invalid()),
-            Some(n) if is_dhttp || n != 443 => format!("{host}:{n}"),
-            _ => host,
-        };
-
-        let cached = {
-            let _registered = self.registered()?;
-            Pool::lookup(name.as_deref(), &target)
-        };
-        let (local, remote, h3) = if let Some(connection) = cached {
-            connection
-        } else {
-            let (local, remote, quic) = endpoint.connect(target.clone()).await?;
-            let registered = self.registered().inspect_err(|_| {
-                drop(
-                    quic.clone()
-                        .close(H3ErrorCode::NoError.into(), "endpoint dismissed"),
-                );
-            })?;
-            let h3 = Pool::for_local(local.clone())
-                .add(
-                    &target,
-                    quic.clone(),
-                    remote.clone(),
-                    registered.settings.clone(),
-                )
-                .inspect_err(|e| drop(quic.clone().close(e.code.into(), &e.reason)))?;
-            drop(registered);
-            if let Some(local) = &local {
-                self.serve(h3.clone(), local.clone(), Some(remote.clone()));
-            }
-            (local, remote, h3)
-        };
-        let mut parts = uri.into_parts();
-        parts.scheme = Some(Scheme::HTTPS);
-        parts.authority = Some(h3.authority().clone());
-        let uri = Uri::from_parts(parts).map_err(|_| invalid())?;
-        let (req, res) = match method {
-            Method::GET => h3.get(uri).await?,
-            _ => h3.execute(method, uri).await?,
-        };
-        if let Some(local) = local {
-            req.insert_extension(local)?;
-        }
-        res.insert_extension(remote)?;
-        Ok((req, res))
-    }
-}
-
-pub async fn execute(
-    method: Method,
-    uri: impl TryInto<Uri> + Send,
-) -> Result<(Request<Write>, Response<Read>)> {
-    ArcH3Endpoint::anonymous().execute(method, uri).await
-}
-
-pub async fn get(uri: impl TryInto<Uri> + Send) -> Result<(Request<Write>, Response<Read>)> {
-    execute(Method::GET, uri).await
 }

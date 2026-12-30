@@ -30,7 +30,7 @@ async fn routes_are_live_but_settings_are_per_connection() {
     })
     .unwrap();
     let registry = H3EndpointRegistry::global();
-    let endpoint = registry.get(Some("BOB.DHTTP.NET")).unwrap();
+    let endpoint = registry.try_get(Some("BOB.DHTTP.NET")).unwrap();
     assert!(endpoint.scopes().is_none());
 
     dhttp::init().await.unwrap();
@@ -94,9 +94,9 @@ async fn routes_are_live_but_settings_are_per_connection() {
     .await
     .unwrap();
 
-    let anonymous = registry.get(None).unwrap();
+    let anonymous = registry.try_get(None).unwrap();
     assert!(anonymous.listen(Scope::Loopback).is_err());
     anonymous.dismiss();
-    assert!(registry.get(None).is_none());
+    assert!(registry.try_get(None).is_none());
     ArcH3Endpoint::from(bob).dismiss();
 }
