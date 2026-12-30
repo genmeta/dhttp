@@ -1,5 +1,6 @@
 mod client;
 mod load;
+mod router;
 mod server;
 
 use std::{
@@ -15,12 +16,12 @@ use tokio::io::AsyncWriteExt;
 
 pub use client::ClientAction;
 pub use load::Load;
+use router::Router;
 pub use server::ServerAction;
 
 use crate::{
     Endpoint, H3ErrorCode, LocalAuthority, RemoteAuthority, Result, Scopes, Settings, StatusCode,
     pool::{H3Conn, Pools},
-    router::Router,
 };
 
 #[derive(Deref, DerefMut)]
