@@ -1,6 +1,8 @@
 use std::{io, path::PathBuf};
 
-use crate::{Endpoint, normalize};
+use dquic::ddns::{DhttpNameExt, util::DHTTP_SUFFIX};
+
+use crate::Endpoint;
 
 /// Standard profile paths. Looking up a path never creates it.
 pub trait Shortcut {
@@ -25,7 +27,7 @@ pub trait Shortcut {
 
 impl Shortcut for Endpoint {
     fn home(&self) -> io::Result<PathBuf> {
-        let name = normalize(self.name()).ok_or(io::ErrorKind::InvalidInput)?;
+        let name = self.name().full_name().ok_or(io::ErrorKind::InvalidInput)?;
         profile_dir(&name)
     }
 }
@@ -37,7 +39,7 @@ pub(crate) fn profile_dir(name: &str) -> io::Result<PathBuf> {
         .or_else(|| dirs::home_dir().map(|dir| dir.join(".dhttp")))
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no DHTTP home directory"))?;
     Ok(root.join(
-        name.strip_suffix(".dhttp.net")
+        name.strip_suffix(DHTTP_SUFFIX)
             .ok_or(io::ErrorKind::InvalidInput)?,
     ))
 }

@@ -5,6 +5,7 @@ use crate::{
 };
 use dquic::{
     dbasis::EndpointAddr,
+    ddns::DhttpNameExt,
     qtls::{self, PemObject},
 };
 use http::HeaderMap;
@@ -289,7 +290,8 @@ pub async fn init(peers: Vec<(String, String)>, roots: Option<Vec<u8>>) -> Resul
         .into_iter()
         .map(|(name, address)| {
             Ok((
-                dhttp::normalize_name(&name).ok_or_else(|| invalid("invalid peer name"))?,
+                name.full_name()
+                    .ok_or_else(|| invalid("invalid peer name"))?,
                 EndpointAddr::direct(address.parse().map_err(invalid)?),
             ))
         })

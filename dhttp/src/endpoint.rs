@@ -27,23 +27,12 @@ use crate::{
     shortcut,
 };
 
-pub fn normalize(input: &str) -> Option<String> {
-    let mut name = input
-        .strip_suffix('~')
-        .unwrap_or(input)
-        .to_ascii_lowercase();
-    if !name.ends_with(".dhttp.net") {
-        name.push_str(".dhttp.net");
-    }
-    name.as_str().is_dhttp_name().then_some(name)
-}
-
 /// Load a profile from an explicit directory named after its endpoint.
 pub async fn load_from(dir: &Path) -> Result<Arc<Endpoint>> {
     let name = dir
         .file_name()
         .and_then(|s| s.to_str())
-        .and_then(normalize)
+        .and_then(DhttpNameExt::full_name)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid endpoint directory"))?;
     load_credentials(&name, dir).await
 }
@@ -271,7 +260,8 @@ impl ArcH3Endpoint {
 
 impl EndpointExt for Endpoint {
     async fn load(name: &str) -> Result<Arc<Self>> {
-        let name = normalize(name)
+        let name = name
+            .full_name()
             .ok_or_else(|| Error::InvalidRequest("invalid endpoint name".into()))?;
         load_credentials(&name, &shortcut::profile_dir(&name)?).await
     }
@@ -351,7 +341,7 @@ impl ClientAction for ArcH3Endpoint {
         let (host, suffix) = authority.as_str().split_by_colon();
         let host = match host {
             "~" => name.as_deref().ok_or_else(invalid)?.to_ascii_lowercase(),
-            h if h.ends_with('~') => normalize(h).ok_or_else(invalid)?,
+            h if h.ends_with('~') => h.full_name().ok_or_else(invalid)?,
             _ if authority.host().starts_with('[') => authority.host().to_ascii_lowercase(),
             h => h.to_ascii_lowercase(),
         };
